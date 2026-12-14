@@ -1,0 +1,3 @@
+rhino3dm>=8.0
+numpy>=1.24
+manifold3d>=3.0  # optional: cuts JewelCAD cutters out of the metal (.jcd)
