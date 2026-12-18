@@ -136,6 +136,14 @@ def geometry_from_3dm(path: str, max_tris: int = 400000):
         S.append(np.stack([k, k + 1], 1))
         nv += len(pts)
 
+    # A trimmed Brep with no cached render mesh cannot be meshed here (rhino3dm has no mesher), and
+    # drawing its faces untrimmed overshoots the real shape. If the file also carries the same shape
+    # as a mesh on a hidden "Cut result" layer, draw that mesh in the Brep's place instead.
+    cut_meshes = [g for g, ln in zip(geoms, olayer) if isinstance(g, rhino3dm.Mesh) and ln == "Cut result" and ln in hidden]
+
+    def has_render_mesh(b):
+        return all((fc.GetMesh(rhino3dm.MeshType.Any) is not None and fc.GetMesh(rhino3dm.MeshType.Any).Faces.Count) for fc in b.Faces)
+
     for g, cur[0] in zip(geoms, olayer):
         name = type(g).__name__
         counts[name] = counts.get(name, 0) + 1
@@ -155,7 +163,12 @@ def geometry_from_3dm(path: str, max_tris: int = 400000):
                 P.append(np.array([[g.Point(i).X, g.Point(i).Y, g.Point(i).Z] for i in range(g.Count)]))
             else:
                 b = g.ToBrep(False) if isinstance(g, rhino3dm.Extrusion) else g
-                if isinstance(b, rhino3dm.Brep):
+                if isinstance(b, rhino3dm.Brep) and cut_meshes and not has_render_mesh(b):
+                    for cm in cut_meshes:
+                        add_mesh(*crease_split(*_mesh(cm)))
+                    cut_meshes = []  # draw it once
+                    notes.add("NURBS result has no render mesh; its 'Cut result' mesh (same shape) is shown instead")
+                elif isinstance(b, rhino3dm.Brep):
                     for fc in b.Faces:
                         rm = fc.GetMesh(rhino3dm.MeshType.Any)
                         if rm is not None and rm.Faces.Count:
