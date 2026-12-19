@@ -177,6 +177,8 @@ function applyDisplay(e){
     m.colorWrite=d!=='rw';m.depthWrite=d!=='rw';m.needsUpdate=true;
   }
   for(const l of e.lines)l.color.set(d==='std'?l.userData.std:0x000000);
+  // a mesh with no curves of its own (an STL / mesh result) gets its sharp edges outlined, as Rhino shows them
+  const f=e.grp.children.find(o=>o.userData.feat);if(f)f.visible=d!=='std'&&!e.ns;
 }
 function setDisplay(){
   const d=$('dsp').value,rh=d!=='std';
@@ -201,9 +203,10 @@ async function load(c,src){   // -> entry {grp,box,mats,nv,nf,ns,np,info}, cache
   let o=16;const V=new Float32Array(buf,o,nv*3);o+=nv*12;
   const F=new Uint32Array(buf,o,nf*3);o+=nf*12;const S=new Uint32Array(buf,o,ns*2);o+=ns*8;const P=new Float32Array(buf,o,np*3);
   const grp=new THREE.Group(),mats=[],lines=[],pos=new THREE.BufferAttribute(V,3);
-  const layers={};
+  const layers={};let feat=null;
   if(nf){
     const g=new THREE.BufferGeometry();g.setAttribute('position',pos);g.setIndex(new THREE.BufferAttribute(F,1));g.computeVertexNormals();
+    {const fm=new THREE.LineBasicMaterial({color:0x000000});feat=new THREE.LineSegments(new THREE.EdgesGeometry(g,25),fm);feat.visible=false;feat.userData.feat=true;grp.add(feat)}
     const mk=(color,metal)=>{const m=new THREE.MeshStandardMaterial({color,metalness:metal?0.45:0.1,roughness:metal?0.42:0.6,side:THREE.DoubleSide,wireframe:$('wire').checked});m.userData.std=[color,metal?0.45:0.1,metal?0.42:0.6];mats.push(m);return m};
     const gs=info.groups||[];
     if(gs.length>1){
