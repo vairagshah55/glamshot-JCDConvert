@@ -979,9 +979,9 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
             if trims[tis[0]][6] in edge_iso and trims[tis[1]][6] in edge_iso:
                 trims[tis[0]][5] = trims[tis[1]][5] = onbrep.SEAM
     stats.update(faces=len(faces), edges=len(edges), vertices=len(verts), trims=len(trims))
-    # one face per component: its triangles are the face's render mesh (a component cut into several faces gets none)
-    once = np.bincount(np.asarray(face_comp, np.int64), minlength=nt) if face_comp else np.zeros(nt, int)
-    stats["render"] = [(Xp[PT[comp == c]].reshape(-1, 3) if once[c] == 1 else None) for c in face_comp]
+    # every face gets the triangles of its component as render mesh (a component cut into several faces
+    # shares them: the same triangles twice draw the same picture)
+    stats["render"] = [Xp[PT[comp == c]].reshape(-1, 3) for c in face_comp]
     parts = (c2, c3, srf, [tuple(v) for v in verts], [tuple(e) for e in edges], trims, loops, faces)
     return parts, stats
 

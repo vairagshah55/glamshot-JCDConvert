@@ -176,6 +176,8 @@ def geometry_from_3dm(path: str, max_tris: int = 400000):
                         else:
                             add_mesh(*_tess_surface(fc.ToNurbsSurface(), scale))
                             notes.add("some Brep faces shown untrimmed (no render mesh in file)")
+                    for ed in b.Edges:  # Rhino draws the edges of a polysurface as dark curves over the shading
+                        add_line(_tess_curve(ed.ToNurbsCurve()))
                 else:
                     notes.add(f"{name} objects are not shown")
         except Exception as ex:  # keep previewing the rest
