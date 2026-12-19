@@ -175,6 +175,45 @@ def _manifold(mesh):
     return man
 
 
+def thin_walls(pieces, limit=0.12, cell=1.5):
+    """Places where the metal is thinner than `limit` (a cutter that nearly meets the metal edge leaves a sheet
+    a few hundredths of a millimetre thick, which cannot be cast). -> (n triangles, area, [(x, y, z, n)])."""
+    import collections
+    v, f = merged(pieces)
+    v, f = np.asarray(v, float), np.asarray(f, np.int64)
+    if not len(f):
+        return 0, 0.0, []
+    t = v[f]
+    nn = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    ar = np.linalg.norm(nn, axis=1) / 2
+    nn /= np.linalg.norm(nn, axis=1, keepdims=True) + 1e-30
+    c = t.mean(1)
+    h = max(limit * 1.25, 1e-6)
+    key = np.floor(c / h).astype(np.int64)
+    grid = collections.defaultdict(list)
+    for i, k in enumerate(map(tuple, key.tolist())):
+        grid[k].append(i)
+    offs = [(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)]
+    thin = []
+    for i in np.flatnonzero(ar > 0.01):
+        k = key[i]
+        for o in offs:
+            hit = False
+            for j in grid.get((k[0] + o[0], k[1] + o[1], k[2] + o[2]), ()):
+                if j != i and nn[i] @ nn[j] < -0.95 and abs((c[j] - c[i]) @ nn[i]) < limit and np.linalg.norm(c[j] - c[i]) < 2.5 * limit:
+                    hit = True
+                    break
+            if hit:
+                thin.append(i)
+                break
+    if not thin:
+        return 0, 0.0, []
+    thin = np.array(thin)
+    cl = collections.Counter(map(tuple, np.floor(c[thin] / cell).astype(np.int64).tolist()))
+    spots = [(*((np.array(k) + 0.5) * cell).round(1).tolist(), n) for k, n in cl.most_common(6)]
+    return len(thin), float(ar[thin].sum()), spots
+
+
 def apply(model, per_span=PER_SPAN, progress=None):
     """Attach model.cut_mesh (metal minus cutters) when possible and explain the outcome in model.notes."""
     n = model.layers.count("Cutters") + sum(1 for x in model.extra if x[0] == "Cutters")
@@ -198,6 +237,15 @@ def apply(model, per_span=PER_SPAN, progress=None):
     if st["sheets"]:
         note += f" ({st['sheets']} open surfaces could not be made solid and were left out of the cut)"
     model.notes.append(note)
+    try:
+        nt, area, spots = thin_walls(model.cut_mesh)
+    except Exception:
+        nt = 0
+    if nt:
+        where = "; ".join("x%.1f y%.1f z%.1f" % s[:3] for s in spots[:4])
+        model.notes.append(f"WARNING: {nt} triangles ({area:.1f} mm2) of the cut result are walls thinner than 0.12 mm, "
+                           f"left by a cutter that nearly meets the metal edge, so they cannot be cast. "
+                           f"Mostly near {where}. Move or resize those cutters in JewelCAD")
 
 
 def cut(model, per_span=PER_SPAN, progress=None):
