@@ -16,6 +16,8 @@ intersections to about the sampling tolerance.
 """
 from __future__ import annotations
 
+import ctypes
+
 import numpy as np
 import rhino3dm
 
@@ -755,6 +757,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
 
     # ---- trims, edges, loops, faces
     c2, c3, srf, verts, edges, trims, loops, faces = [], [], [], [], [], [], [], []
+    face_comp = []  # per face: the component of triangles it came from (for its render mesh)
     srf_ix, vert_ix, edge_ix = {}, {}, {}
     edge_path = []
     face_of = {}
@@ -963,6 +966,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                 loops.append((ti_list, onbrep.OUTER if n_l == 0 else onbrep.INNER, fi))
                 li_list.append(li)
             faces.append((li_list, srf_ix[sid], comp_area[cmp_] < 0))
+            face_comp.append(int(cmp_))
 
     for ei, e in enumerate(edges):
         tis = e[3]
@@ -975,6 +979,9 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
             if trims[tis[0]][6] in edge_iso and trims[tis[1]][6] in edge_iso:
                 trims[tis[0]][5] = trims[tis[1]][5] = onbrep.SEAM
     stats.update(faces=len(faces), edges=len(edges), vertices=len(verts), trims=len(trims))
+    # one face per component: its triangles are the face's render mesh (a component cut into several faces gets none)
+    once = np.bincount(np.asarray(face_comp, np.int64), minlength=nt) if face_comp else np.zeros(nt, int)
+    stats["render"] = [(Xp[PT[comp == c]].reshape(-1, 3) if once[c] == 1 else None) for c in face_comp]
     parts = (c2, c3, srf, [tuple(v) for v in verts], [tuple(e) for e in edges], trims, loops, faces)
     return parts, stats
 
@@ -1018,6 +1025,28 @@ def _group_loops(lps):
             groups[0].append(h)  # a loop that runs across the seam: not decided by the plain test
     return groups
 
+
+
+def _set_render_meshes(brep, tris):
+    """Give every face the triangles it came from as its render mesh, so Rhino shades the file at once."""
+    try:
+        if not tris or len(tris) != len(brep.Faces):
+            return
+        for fc, xyz in zip(brep.Faces, tris):
+            if xyz is None or not len(xyz):
+                continue
+            m = rhino3dm.Mesh()
+            for x, y, z in xyz.tolist():
+                m.Vertices.Add(x, y, z)
+            for i in range(0, len(xyz), 3):
+                m.Faces.AddFace(i, i + 1, i + 2)
+            m.Normals.ComputeNormals()
+            if fc.SetMesh(m, rhino3dm.MeshType.Render):
+                # the face now owns the mesh; the Python wrapper must never free it too (double free
+                # corrupts the heap), so it is leaked on purpose
+                ctypes.pythonapi.Py_IncRef(ctypes.py_object(m))
+    except Exception:
+        pass  # only a display aid
 
 
 # ---------------------------------------------------------------- the boolean tree
@@ -1076,6 +1105,8 @@ def _cut_top(model, n, top, per_span, refine, salt):
             rec["stats"] = st
             brep, ok, log = onbrep.make_brep(*parts)
             rec.update(brep=brep, ok=bool(ok and brep is not None), report=log)
+            if rec["ok"]:
+                _set_render_meshes(brep, st.pop("render", None))
             if not rec["ok"]:
                 rec["parts"] = parts
         except (CutError, KeyError, ValueError, IndexError) as ex:
