@@ -22,7 +22,7 @@ Run from the project folder.
 jcd23dm serve
 ```
 
-This opens `http://localhost:8000`. Drag a `.jcd`, `.igs`, `.stl`, `.obj` or `.3dm` file onto the page. A three.js viewer shows the geometry of the `.3dm` that will be downloaded (orbit, pan, zoom, Iso/Top/Front/Right views, wireframe, grid; Z is up), then click **Download**. Dropping a `.3dm` previews that file itself. NURBS surfaces are tessellated for display only; the saved file keeps true NURBS. The viewer libraries are bundled in `jcd23dm/static`, so it works offline. Press Ctrl+C in the terminal to stop. Options: `--port 9000`, `--no-browser`. The server only listens on your own computer.
+This opens `http://localhost:8000`. Drag a `.jcd`, `.igs`, `.stl`, `.obj` or `.3dm` file onto the page. A three.js viewer shows the geometry of the `.3dm` that will be downloaded (orbit, pan, zoom, Iso/Top/Front/Right views, wireframe, grid, a Display menu with Rhino Shaded and Rhino Wireframe looks; Z is up), then click **Download**. Dropping a `.3dm` previews that file itself. NURBS surfaces are tessellated for display only; the saved file keeps true NURBS. The viewer libraries are bundled in `jcd23dm/static`, so it works offline. Press Ctrl+C in the terminal to stop. Options: `--port 9000`, `--no-browser`. The server only listens on your own computer.
 
 ### Convert IGES (.igs / .iges) to .3dm
 

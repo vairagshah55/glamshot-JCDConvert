@@ -88,7 +88,7 @@ hidden layer &ldquo;Cut result&rdquo;, the uncut shapes on the hidden layers &ld
 </div>
 <div>
 <div id="tb"><span id="bar"><button data-v="fit">Fit all</button><button data-z="0.7" title="Zoom in">+</button><button data-z="1.43" title="Zoom out">&minus;</button><button data-v="iso">Iso</button><button data-v="top">Top</button><button data-v="front">Front</button><button data-v="right">Right</button>
-<span id="lay"></span><label><input type="checkbox" id="wire"> Wireframe</label><label><input type="checkbox" id="grid" checked> Grid</label></span>
+<span id="lay"></span><label>Display <select id="dsp"><option value="std">Standard</option><option value="rs">Rhino Shaded</option><option value="rw">Rhino Wireframe</option></select></label><label><input type="checkbox" id="wire"> Wireframe</label><label><input type="checkbox" id="grid" checked> Grid</label></span>
 <span id="src" style="display:none"><button data-s="cmp">Compare</button><button data-s="orig">Original only</button><button data-s="result">Result only</button></span></div>
 <div id="viewer">
 <div class="pane" id="pL"><div class="ph">Original<small id="nL"></small></div><div class="pb"><div id="phL" class="phd">Choose a file to preview it</div></div><div class="ps" id="sL"></div></div>
@@ -113,7 +113,7 @@ const camera=new THREE.PerspectiveCamera(35,1,0.01,100000);camera.up.set(0,0,1);
 const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;
 let lastView=null,moved=false,fitSize='';controls.addEventListener('start',()=>{moved=true});
 const key=new THREE.DirectionalLight(0xffffff,1.6);scene.add(key);
-scene.add(new THREE.HemisphereLight(0xffffff,0xb0b0bb,0.9));
+const hemi=new THREE.HemisphereLight(0xffffff,0xb0b0bb,0.9);scene.add(hemi);
 const model=new THREE.Group();scene.add(model);
 let gridObj=null,box=new THREE.Box3(),bsph=new THREE.Sphere(),cache={};
 function resize(){const w=host.clientWidth,h=host.clientHeight;if(!w||!h)return;renderer.setSize(w,h,false)}
@@ -165,6 +165,27 @@ document.querySelectorAll('#bar button[data-z]').forEach(b=>b.onclick=()=>{   //
   const f=+b.dataset.z,d=camera.position.clone().sub(controls.target).multiplyScalar(f);
   camera.position.copy(controls.target).add(d);controls.update();
 });
+// Display modes that imitate Rhino's viewport: Shaded = grey matte surfaces with black edges on a grey
+// background, Wireframe = the edges / curves only (the preview has no isocurves).
+const rhinoBg=new THREE.Color(0xaab3bd),stdBg=new THREE.Color(0xffffff),stdEnv=scene.environment;
+function applyDisplay(e){
+  const d=$('dsp').value;
+  for(const m of e.mats){
+    const std=m.userData.std;
+    if(d==='rs'){m.color.set(0xd2d2d2);m.metalness=0;m.roughness=0.85;m.polygonOffset=true;m.polygonOffsetFactor=1;m.polygonOffsetUnits=1}
+    else{m.color.set(std[0]);m.metalness=std[1];m.roughness=std[2];m.polygonOffset=false}
+    m.colorWrite=d!=='rw';m.depthWrite=d!=='rw';m.needsUpdate=true;
+  }
+  for(const l of e.lines)l.color.set(d==='std'?l.userData.std:0x000000);
+}
+function setDisplay(){
+  const d=$('dsp').value,rh=d!=='std';
+  scene.background=rh?rhinoBg:stdBg;scene.environment=rh?null:stdEnv;
+  renderer.toneMapping=rh?THREE.NoToneMapping:THREE.ACESFilmicToneMapping;
+  hemi.intensity=rh?1.4:0.9;key.intensity=rh?1.2:1.6;
+  for(const k in cache)applyDisplay(cache[k]);
+}
+$('dsp').onchange=setDisplay;
 $('wire').onchange=e=>{for(const k in cache)for(const m of cache[k].mats)m.wireframe=e.target.checked};
 $('grid').onchange=e=>{if(gridObj)gridObj.visible=e.target.checked};
 let converted=false,uid=null;
@@ -179,11 +200,11 @@ async function load(c,src){   // -> entry {grp,box,mats,nv,nf,ns,np,info}, cache
   const buf=await r.arrayBuffer(),[nv,nf,ns,np]=new Uint32Array(buf,0,4);
   let o=16;const V=new Float32Array(buf,o,nv*3);o+=nv*12;
   const F=new Uint32Array(buf,o,nf*3);o+=nf*12;const S=new Uint32Array(buf,o,ns*2);o+=ns*8;const P=new Float32Array(buf,o,np*3);
-  const grp=new THREE.Group(),mats=[],pos=new THREE.BufferAttribute(V,3);
+  const grp=new THREE.Group(),mats=[],lines=[],pos=new THREE.BufferAttribute(V,3);
   const layers={};
   if(nf){
     const g=new THREE.BufferGeometry();g.setAttribute('position',pos);g.setIndex(new THREE.BufferAttribute(F,1));g.computeVertexNormals();
-    const mk=(color,metal)=>{const m=new THREE.MeshStandardMaterial({color,metalness:metal?0.45:0.1,roughness:metal?0.42:0.6,side:THREE.DoubleSide,wireframe:$('wire').checked});mats.push(m);return m};
+    const mk=(color,metal)=>{const m=new THREE.MeshStandardMaterial({color,metalness:metal?0.45:0.1,roughness:metal?0.42:0.6,side:THREE.DoubleSide,wireframe:$('wire').checked});m.userData.std=[color,metal?0.45:0.1,metal?0.42:0.6];mats.push(m);return m};
     const gs=info.groups||[];
     if(gs.length>1){
       const arr=gs.map((q,i)=>{g.addGroup(q.start*3,q.count*3,i);const metal=q.name==='Metal'||q.name==='Cut result';const m=mk(metal?0xe9c766:q.color,metal);m.visible=layerVis[q.name]!==false;layers[q.name]=m;return m});
@@ -192,7 +213,7 @@ async function load(c,src){   // -> entry {grp,box,mats,nv,nf,ns,np,info}, cache
   }
   if(ns){
     const g=new THREE.BufferGeometry();g.setAttribute('position',pos);g.setIndex(new THREE.BufferAttribute(S,1));
-    grp.add(new THREE.LineSegments(g,new THREE.LineBasicMaterial({color:nf?0x6b4a00:0xb8860b})));
+    const lm=new THREE.LineBasicMaterial({color:nf?0x6b4a00:0xb8860b});lm.userData.std=lm.color.getHex();lines.push(lm);grp.add(new THREE.LineSegments(g,lm));
   }
   if(np){
     const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(P,3));
@@ -202,7 +223,7 @@ async function load(c,src){   // -> entry {grp,box,mats,nv,nf,ns,np,info}, cache
   for(let i=0;i<nv;i++)bx.expandByPoint(t.fromBufferAttribute(pos,i));
   for(let i=0;i<np;i++)bx.expandByPoint(t.set(P[i*3],P[i*3+1],P[i*3+2]));
   const fit=[],step=Math.max(1,Math.floor(nv/4000));for(let i=0;i<nv;i+=step)fit.push(new THREE.Vector3().fromBufferAttribute(pos,i));
-  return cache[k]={grp,box:bx,mats,nv,nf,ns,np,info,layers,fit};
+  const ent=cache[k]={grp,box:bx,mats,lines,nv,nf,ns,np,info,layers,fit};applyDisplay(ent);return ent;
 }
 const stat=(e,sz)=>sz.x.toFixed(2)+' x '+sz.y.toFixed(2)+' x '+sz.z.toFixed(2)+' | '+e.nf.toLocaleString()+' tris'+(e.ns?' | '+e.ns.toLocaleString()+' segs':'')+(e.np?' | '+e.np+' pts':'');
 const layerVis={Cutters:false};   // cutters start hidden so the view shows the metal only
