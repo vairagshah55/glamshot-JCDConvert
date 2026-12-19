@@ -1035,11 +1035,15 @@ def _set_render_meshes(brep, tris):
         for fc, xyz in zip(brep.Faces, tris):
             if xyz is None or not len(xyz):
                 continue
+            # weld the corners of the face's own triangles, so the shading is smooth across the face
+            u, inv = np.unique(np.round(xyz, 7), axis=0, return_inverse=True)
+            inv = inv.ravel()
             m = rhino3dm.Mesh()
-            for x, y, z in xyz.tolist():
+            for x, y, z in u.tolist():
                 m.Vertices.Add(x, y, z)
-            for i in range(0, len(xyz), 3):
-                m.Faces.AddFace(i, i + 1, i + 2)
+            for a, b, c in inv.reshape(-1, 3).tolist():
+                if a != b and b != c and a != c:
+                    m.Faces.AddFace(a, b, c)
             m.Normals.ComputeNormals()
             if fc.SetMesh(m, rhino3dm.MeshType.Render):
                 # the face now owns the mesh; the Python wrapper must never free it too (double free
