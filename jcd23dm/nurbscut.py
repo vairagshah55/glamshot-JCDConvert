@@ -340,11 +340,12 @@ def _polyline(points, dim):
     return onbrep.blob(nc), (0.0, float(t[-1]))
 
 
-def _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, skip, X):
+def _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, skip, X, gaps=None):
     """Pull the vertices shared by two or more surfaces onto the real intersection of those surfaces.
 
     prim: {pid: {sid: [node, node...]}} (first node of each surface is solved, the others follow it).
-    Changes node_uv and X in place. -> (number refined, number left as sampled, worst gap left)."""
+    Changes node_uv and X in place; gaps (array per pid), when given, receives the gap left at each vertex.
+    -> (number refined, number left as sampled, worst gap left)."""
     by_k = {}
     for pid, by in prim.items():
         if len(by) < 2 or pid in skip:
@@ -419,9 +420,13 @@ def _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, skip, X):
             if not good[i]:
                 kept += 1
                 worst = max(worst, float(first[i]))
+                if gaps is not None:
+                    gaps[pid] = first[i]
                 continue
             done += 1
             worst = max(worst, float(best[i]))
+            if gaps is not None:
+                gaps[pid] = best[i]
             X[pid] = Pm[i]
             for j, a in enumerate(keys[i]):
                 lst = prim[pid][a]
@@ -430,6 +435,67 @@ def _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, skip, X):
                     free = ~node_lock[other]
                     node_uv[other][free] = best_uv[i, j][free]
     return done, kept, worst
+
+
+def _step(sf):
+    """Typical distance between neighbouring sample points of a surface, along its finer direction."""
+    h = getattr(sf, "_step", None)
+    if h is None:
+        uu, vv = np.meshgrid(sf.us, sf.vs, indexing="ij")
+        G = sf.eval(uu.ravel(), vv.ravel()).reshape(len(sf.us), len(sf.vs), 3)
+        runs = [np.linalg.norm(np.diff(G, axis=ax), axis=2) for ax in (0, 1)]
+        cand = [float(x[x > 0].mean()) for x in runs if (x > 0).any()]
+        h = sf._step = min(cand) if cand else float(sf.size)
+    return h
+
+
+def _project(sf, X, uv, rounds=12):
+    """(u, v) of the points of the surface nearest to X, searched from the given (u, v)."""
+    uv = np.array(uv, float)
+    lim = 2.0 * sf.cell
+    for _ in range(rounds):
+        S, Su, Sv = sf.eval(uv[:, 0], uv[:, 1], True)
+        r = S - X
+        a, b, c = (Su * Su).sum(1), (Su * Sv).sum(1), (Sv * Sv).sum(1)
+        g0, g1 = (Su * r).sum(1), (Sv * r).sum(1)
+        lam = 1e-12 * (a + c) + 1e-30
+        det = (a + lam) * (c + lam) - b * b
+        step = np.stack([-((c + lam) * g0 - b * g1) / det, -((a + lam) * g1 - b * g0) / det], 1)
+        uv = np.clip(uv + np.clip(step, -lim, lim), sf.lo, sf.hi)
+    return uv
+
+
+def _mend_uv(P, T, tsid, surfs, UV):
+    """Corners whose (u, v) does not give their own point get the (u, v) that does. -> number mended.
+
+    The boolean interpolates (u, v) for the vertices it creates. On an edge that lies along a seam it can
+    blend the two sides (u = 0.4 between neighbours at 0.01 and 0.98), a value that belongs to a place far
+    away on the surface; everything built on it afterwards (seam side, trim curve, the start of the
+    refinement) would be wrong. Such a corner is searched again from a sound corner of its own triangle,
+    which also puts it on that triangle's side of the seam."""
+    mended = 0
+    for s in np.unique(tsid):
+        sf = surfs[int(s)]
+        m = np.flatnonzero(tsid == s)
+        uv3 = UV[m]
+        X3 = P[T[m]][:, :, :3]
+        d = np.linalg.norm(sf.eval(uv3[:, :, 0].ravel(), uv3[:, :, 1].ravel()) - X3.reshape(-1, 3), axis=1).reshape(-1, 3)
+        thr = 0.5 * _step(sf)
+        rows, cols = np.nonzero(d > thr)
+        if not len(rows):
+            continue
+        best = d[rows].argmin(axis=1)
+        ok = d[rows, best] <= thr
+        rows, cols, best = rows[ok], cols[ok], best[ok]
+        if not len(rows):
+            continue
+        new = _project(sf, X3[rows, cols], uv3[rows, best])
+        dn = np.linalg.norm(sf.eval(new[:, 0], new[:, 1]) - X3[rows, cols], axis=1)
+        acc = dn < d[rows, cols]
+        uv3[rows[acc], cols[acc]] = new[acc]
+        UV[m] = uv3
+        mended += int(acc.sum())
+    return mended
 
 
 def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
@@ -460,6 +526,8 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
     FREE = np.zeros((nt, 3), np.int8)
     sids = np.unique(tsid)
     stats_straddle = [0]
+    if _pass == 0:  # later rounds start from (u, v) that were already checked
+        _mend_uv(P, T, tsid, surfs, UV)
     for s in sids:
         sf = surfs[int(s)]
         m = tsid == s
@@ -551,8 +619,9 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
     for nd in range(nn):
         prim.setdefault(int(node_pid[nd]), {}).setdefault(int(node_sid[nd]), []).append(nd)
     stats = {"refined": 0, "sampled": 0, "gap": 0.0, "straddle": stats_straddle[0], "triangles": nt}
+    gap_at = np.zeros(npos)  # per position: how far apart its surfaces still are there
     if refine:
-        d, k, w = _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, pole_pids, Xp)
+        d, k, w = _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, pole_pids, Xp, gap_at)
         stats.update(refined=d, sampled=k, gap=w)
 
     # ---- half edges, mates, faces (= groups of triangles joined across interior edges)
@@ -762,7 +831,9 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
     edge_path = []
     face_of = {}
     face_loops = {}
-    tol_e = max(stats["gap"], 1e-6)
+    # Tolerances are per vertex and per edge (the gap left along it), not the worst gap of the whole piece:
+    # one grazing cut must not make every edge of the solid look loose.
+    TOL_MIN = 1e-6
 
     vtol = 2e-9 * max(np.ptp(Xp[np.unique(PT)], axis=0).max(), 1e-9)
     vgrid = {}
@@ -779,7 +850,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                                 vert_ix[p] = vert_ix[q]
                                 return vert_ix[p]
             vert_ix[p] = len(verts)
-            verts.append([tuple(map(float, x)), [], tol_e])
+            verts.append([tuple(map(float, x)), [], max(float(gap_at[p]), TOL_MIN)])
             vgrid.setdefault(cell, []).append(p)
         return vert_ix[p]
 
@@ -893,16 +964,40 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                 li = len(loops)
                 ti_list = []
                 tl2 = []
+                mend = False
                 for t in tl:
                     pa = t["path"]
-                    if not t.get("singular") and len(pa) >= 4 and (pa[0] == pa[-1] or vertex(pa[0]) == vertex(pa[-1])):
+                    closed = not t.get("singular") and (pa[0] == pa[-1] or vertex(pa[0]) == vertex(pa[-1]))
+                    if closed and len(pa) >= 4:
                         # a closed edge is cut in two, at the vertex with the lowest id (the face on its
                         # other side finds the same vertex): two edges, never a closed one
                         k_ = 1 + int(np.argmin(pa[1:-1]))
                         tl2.append({"path": pa[:k_ + 1], "uv": t["uv"][:k_ + 1]})
                         tl2.append({"path": pa[k_:], "uv": t["uv"][k_:]})
+                    elif closed:
+                        # Two or three points that start and end on one vertex: a spike of no width (out to a
+                        # point and back), left where refinement brought two mesh vertices onto one point.
+                        # It bounds nothing, and openNURBS cannot tell which way round it runs. The face on
+                        # its other side meets the same test, so the edge goes from both and the solid stays
+                        # closed; the loop simply carries on from the same vertex.
+                        mend = True
+                        stats["spikes"] = stats.get("spikes", 0) + 1
                     else:
                         tl2.append(t)
+                if mend:
+                    if not tl2:
+                        # the whole outline was spikes: a sliver without area, not a face
+                        if n_l == 0 and len(lps) > 1:
+                            raise CutError("face without area has holes")
+                        stats["slivers"] = stats.get("slivers", 0) + 1
+                        continue
+                    for i_, t in enumerate(tl2):  # close the outline in (u, v) where a spike went
+                        prev = tl2[i_ - 1]
+                        gap_ = np.abs(prev["uv"][-1] - t["uv"][0]).max()
+                        if 0 < gap_ <= 1e-6 * sf.range.max() and not t.get("singular") and vertex(prev["path"][-1]) == vertex(t["path"][0]):
+                            uv_ = np.array(t["uv"], float)
+                            uv_[0] = prev["uv"][-1]
+                            tl2[i_] = dict(t, uv=uv_)
                 for t in tl2:
                     uv = t["uv"]
                     keep2 = np.ones(len(uv), bool)
@@ -949,7 +1044,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                             edge_ix[k3] = len(edges)
                             b3, dom3 = _polyline(Xp[list(path)], 3)
                             ea, eb = vertex(path[0]), vertex(path[-1])
-                            edges.append([len(c3), dom3, (ea, eb), [], tol_e])
+                            edges.append([len(c3), dom3, (ea, eb), [], max(float(gap_at[list(path)].max()), TOL_MIN)])
                             c3.append(b3)
                             edge_path.append(path)
                             verts[ea][1].append(edge_ix[k3])
@@ -965,6 +1060,8 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                     ti_list.append(ti)
                 loops.append((ti_list, onbrep.OUTER if n_l == 0 else onbrep.INNER, fi))
                 li_list.append(li)
+            if not li_list:
+                continue  # a sliver: nothing was written for it
             faces.append((li_list, srf_ix[sid], comp_area[cmp_] < 0))
             face_comp.append(int(cmp_))
 
@@ -1037,6 +1134,11 @@ def _set_render_meshes(brep, tris):
                 continue
             # weld the corners of the face's own triangles, so the shading is smooth across the face
             u, inv = np.unique(np.round(xyz, 7), axis=0, return_inverse=True)
+            inv = inv.reshape(-1, 3)
+            if not ((inv[:, 0] != inv[:, 1]) & (inv[:, 1] != inv[:, 2]) & (inv[:, 0] != inv[:, 2])).any():
+                # a face smaller than the rounding: keep its corners as they are, so that it still has a
+                # mesh (a viewer takes a Brep with a face without one as not meshed at all)
+                u, inv = np.unique(xyz, axis=0, return_inverse=True)
             inv = inv.ravel()
             m = rhino3dm.Mesh()
             for x, y, z in u.tolist():
@@ -1054,9 +1156,30 @@ def _set_render_meshes(brep, tris):
 
 
 # ---------------------------------------------------------------- the boolean tree
+def _drop_copies(parts, count):
+    """Shapes to be joined, without the ones that are a copy of an earlier one (same solid to within a
+    thousandth of its volume: a mirror copy laid back on its original, say). Joining a shape with its own
+    copy adds nothing, but the two skins run a hair apart over their whole area, and no clean edge can be
+    cut between surfaces that never really cross."""
+    keep = []
+    for p in parts:
+        bb = np.array(p.bounding_box())
+        v = p.volume()
+        ext = max(float((bb[3:] - bb[:3]).max()), 1e-12)
+        for q, bq, vq in keep:
+            if (np.abs(bb - bq).max() < 0.02 * ext and abs(v - vq) < 1e-3 * max(v, vq)
+                    and min(v, vq) - (p ^ q).volume() < 1e-3 * min(v, vq)):
+                count[0] += 1
+                break
+        else:
+            keep.append((p, bb, v))
+    return [k[0] for k in keep]
+
+
 def _cut_top(model, n, top, per_span, refine, salt):
     """Evaluate one top-level expression of model.tree; each closed piece -> a record."""
     surfs = {}
+    copies = [0]
 
     def leaf(idx):
         try:
@@ -1078,6 +1201,7 @@ def _cut_top(model, n, top, per_span, refine, salt):
             parts = [p for p in (build(k) for k in e[1]) if p is not None]
             if not parts:
                 return None
+            parts = _drop_copies(parts, copies)
             return parts[0] if len(parts) == 1 else _m.Manifold.batch_boolean(parts, _m.OpType.Add)
         a, b = build(e[1]), build(e[2])
         if a is None:
@@ -1106,6 +1230,7 @@ def _cut_top(model, n, top, per_span, refine, salt):
             for r in range(len(ro)):
                 tsid[ri[r] // 3: ri[r + 1] // 3] = ro[r]
             parts, st = build_brep(P, T, pid, tsid, surfs, refine)
+            st["copies"] = copies[0]
             rec["stats"] = st
             brep, ok, log = onbrep.make_brep(*parts)
             rec.update(brep=brep, ok=bool(ok and brep is not None), report=log)
@@ -1170,6 +1295,9 @@ def apply(model, per_span=PER_SPAN, progress=None):
     gap = max([r["stats"].get("gap", 0.0) for r in good] or [0.0])
     note = (f"NURBS result: {len(good)} of {len(res)} pieces are closed NURBS polysurfaces ({faces} trimmed faces, "
             f"checked valid by openNURBS, edges within {max(gap, 1e-6):.1g} mm) on the layer 'NURBS result'")
+    copies = max([r["stats"].get("copies", 0) for r in res] or [0])
+    if copies:
+        note += f"; {copies} shapes that are copies lying on their original were joined as one"
     if len(good) < len(res):
         note += f"; {len(res) - len(good)} pieces could not be built as NURBS and are only in the mesh on the layer 'Cut result'"
     model.notes.append(note)

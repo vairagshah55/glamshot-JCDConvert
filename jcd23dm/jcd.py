@@ -14,7 +14,8 @@ Layout (little endian):
             cutter of a boolean group; it then cuts a gem-shaped seat.
   '%'     = closes the innermost open group
   group   = 3 matrices, then u16 kind: 2 = plain group (any number of children),
-            4 = boolean "first child minus second child" (always exactly two children).
+            4 = boolean "first child minus all the other children". Usually two children; a
+            body cut by several cutters at once (a cutter and its mirror copy, say) has more.
             JewelCAD applies the subtraction only when it renders, so the file (and its IGES
             export) holds the cutter shapes as ordinary surfaces.
 Points are stored in world coordinates. Surfaces are uniform cubic B-splines over the net:
@@ -188,7 +189,7 @@ def read_jcd(raw: bytes) -> Model | None:
             par = stack[-1]
             par["nchild"] += 1
             par.setdefault("kids", []).append(nd)
-            nd["cut"] = par["cut"] or (par.get("kind") == BOOL_SUBTRACT and par["nchild"] == 2)
+            nd["cut"] = par["cut"] or (par.get("kind") == BOOL_SUBTRACT and par["nchild"] >= 2)
         else:
             tops.append(nd)
         try:
@@ -248,6 +249,8 @@ def read_jcd(raw: bytes) -> Model | None:
         kids = [expr(k) for k in nd.get("kids", [])]
         if nd.get("kind") == BOOL_SUBTRACT and len(kids) == 2:
             return ("d", kids[0], kids[1])
+        if nd.get("kind") == BOOL_SUBTRACT and len(kids) > 2:  # one body, several cutters
+            return ("d", kids[0], ("u", [k for k in kids[1:] if k is not None]))
         return ("u", [k for k in kids if k is not None])
 
     model.tree = [e for e in (expr(nd) for nd in tops if not nd["state"] & 2 or visible is surfs) if e is not None]
@@ -277,6 +280,10 @@ def read_jcd(raw: bytes) -> Model | None:
                            "(standard proportions; JewelCAD stores only their size and position)")
     if cutters:
         model.notes.append(f"{cutters} stone-shaped cutters found: each cuts a gem seat into the metal")
+    multi = sum(1 for nd in nodes if nd["t"] == GROUP and nd.get("kind") == BOOL_SUBTRACT and nd["nchild"] > 2
+                and not (nd["top"]["state"] & 2 and visible is not surfs))
+    if multi:
+        model.notes.append(f"{multi} boolean groups have more than one cutter: every shape after the first is subtracted")
     odd = sorted({nd["kind"] for nd in nodes if nd["t"] == GROUP and nd.get("kind") not in (2, BOOL_SUBTRACT)
                   and not (nd["top"]["state"] & 2 and visible is not surfs)})
     if odd:  # only kinds 2 and 4 have been seen so far; say so instead of guessing silently

@@ -166,7 +166,7 @@ document.querySelectorAll('#bar button[data-z]').forEach(b=>b.onclick=()=>{   //
   camera.position.copy(controls.target).add(d);controls.update();
 });
 // Display modes that imitate Rhino's viewport: Shaded = grey matte surfaces with black edges on a grey
-// background, Wireframe = the edges / curves only (the preview has no isocurves).
+// background, Wireframe = the edges / curves plus the isocurves of NURBS faces.
 const rhinoBg=new THREE.Color(0xaab3bd),stdBg=new THREE.Color(0xffffff),stdEnv=scene.environment;
 function applyDisplay(e){
   const d=$('dsp').value;
@@ -179,6 +179,7 @@ function applyDisplay(e){
   for(const l of e.lines)l.color.set(d==='std'?l.userData.std:0x000000);
   // a mesh with no curves of its own (an STL / mesh result) gets its sharp edges outlined, as Rhino shows them
   const f=e.grp.children.find(o=>o.userData.feat);if(f)f.visible=d!=='std'&&!e.ns;
+  const iso=e.grp.children.find(o=>o.userData.iso);if(iso)iso.visible=d==='rw';
 }
 function setDisplay(){
   const d=$('dsp').value,rh=d!=='std';
@@ -201,7 +202,8 @@ async function load(c,src){   // -> entry {grp,box,mats,nv,nf,ns,np,info}, cache
   const info=JSON.parse(decodeURIComponent(r.headers.get('X-Info')||'%7B%7D'));
   const buf=await r.arrayBuffer(),[nv,nf,ns,np]=new Uint32Array(buf,0,4);
   let o=16;const V=new Float32Array(buf,o,nv*3);o+=nv*12;
-  const F=new Uint32Array(buf,o,nf*3);o+=nf*12;const S=new Uint32Array(buf,o,ns*2);o+=ns*8;const P=new Float32Array(buf,o,np*3);
+  const F=new Uint32Array(buf,o,nf*3);o+=nf*12;const S=new Uint32Array(buf,o,ns*2);o+=ns*8;const P=new Float32Array(buf,o,np*3);o+=np*12;
+  const ni=buf.byteLength>=o+4?new Uint32Array(buf,o,1)[0]:0,I=ni?new Uint32Array(buf,o+4,ni*2):null;
   const grp=new THREE.Group(),mats=[],lines=[],pos=new THREE.BufferAttribute(V,3);
   const layers={};let feat=null;
   if(nf){
@@ -217,6 +219,10 @@ async function load(c,src){   // -> entry {grp,box,mats,nv,nf,ns,np,info}, cache
   if(ns){
     const g=new THREE.BufferGeometry();g.setAttribute('position',pos);g.setIndex(new THREE.BufferAttribute(S,1));
     const lm=new THREE.LineBasicMaterial({color:nf?0x6b4a00:0xb8860b});lm.userData.std=lm.color.getHex();lines.push(lm);grp.add(new THREE.LineSegments(g,lm));
+  }
+  if(ni){   // isocurves of the NURBS faces: only the Rhino Wireframe display shows them
+    const g=new THREE.BufferGeometry();g.setAttribute('position',pos);g.setIndex(new THREE.BufferAttribute(I,1));
+    const im=new THREE.LineSegments(g,new THREE.LineBasicMaterial({color:0x000000}));im.visible=false;im.userData.iso=true;grp.add(im);
   }
   if(np){
     const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(P,3));
