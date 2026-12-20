@@ -4,6 +4,12 @@ import numpy as np
 import rhino3dm
 
 
+def add_layer(f: rhino3dm.File3dm, layer: rhino3dm.Layer) -> int:
+    """Add a layer and return its index. rhino3dm 9 returns None from Layers.Add, 8 returns the index."""
+    ix = f.Layers.Add(layer)
+    return len(f.Layers) - 1 if ix is None else ix
+
+
 def mesh_to_rhino(vertices: np.ndarray, faces: np.ndarray) -> rhino3dm.Mesh:
     m = rhino3dm.Mesh()
     add_v, add_f = m.Vertices.Add, m.Faces.AddFace
@@ -43,7 +49,7 @@ def write_curves_3dm(path: str, curves, version: int = 7) -> None:
         if name not in layers:
             lyr = rhino3dm.Layer()
             lyr.Name = name
-            layers[name] = f.Layers.Add(lyr)
+            layers[name] = add_layer(f, lyr)
         attr = rhino3dm.ObjectAttributes()
         attr.LayerIndex = layers[name]
         pl = rhino3dm.Point3dList()

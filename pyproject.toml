@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Best-effort JewelCAD .jcd to Rhino .3dm converter (also STL/OBJ to .3dm)"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = ["rhino3dm>=8.0", "numpy>=1.24"]
+dependencies = ["rhino3dm>=8.0,<9", "numpy>=1.24"]
 
 [project.scripts]
 jcd23dm = "jcd23dm.cli:main"

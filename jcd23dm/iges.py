@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import rhino3dm
 
+from .writer import add_layer
+
 UNITS = {
     1: rhino3dm.UnitSystem.Inches, 2: rhino3dm.UnitSystem.Millimeters, 4: rhino3dm.UnitSystem.Feet,
     6: rhino3dm.UnitSystem.Meters, 7: rhino3dm.UnitSystem.Kilometers, 10: rhino3dm.UnitSystem.Centimeters,
@@ -309,7 +311,7 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
         lyr.Name = "NURBS result"
         lyr.Color = LAYER_COLORS["Metal"]
         attr = rhino3dm.ObjectAttributes()
-        attr.LayerIndex = f.Layers.Add(lyr)
+        attr.LayerIndex = add_layer(f, lyr)
         for k, r in enumerate(breps):
             attr.Name = f"polysurface {k + 1}"
             f.Objects.AddBrep(r["brep"], attr)
@@ -321,7 +323,7 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
         if breps and len(breps) == len(model.nurbs):
             lyr.Visible = False  # every piece is there as a NURBS polysurface; the mesh is kept for reference
         attr = rhino3dm.ObjectAttributes()
-        attr.LayerIndex = f.Layers.Add(lyr)
+        attr.LayerIndex = add_layer(f, lyr)
         for k, (v, fc) in enumerate(model.cut_mesh):
             attr.Name = f"cut result {k + 1}"
             f.Objects.AddMesh(mesh_to_rhino(v, fc), attr)
@@ -332,7 +334,7 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
         lyr.Color = LAYER_COLORS.get(name, (128, 128, 128, 255))
         if name == "Cutters" or (model.cut_mesh is not None and name != "Stones"):
             lyr.Visible = False  # exact surfaces kept for Rhino, hidden by default
-        layer_ix[name] = f.Layers.Add(lyr)
+        layer_ix[name] = add_layer(f, lyr)
     for name, label, v, fc in model.extra:
         from .writer import mesh_to_rhino
         attr = rhino3dm.ObjectAttributes()
