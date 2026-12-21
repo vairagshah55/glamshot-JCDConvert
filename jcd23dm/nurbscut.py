@@ -2269,8 +2269,413 @@ def cut(model, per_span=PER_SPAN, progress=None, refine=True, tries=TRIES):
     return out
 
 
-def apply(model, per_span=PER_SPAN, progress=None):
-    """Attach model.nurbs (the cut design as NURBS polysurfaces) and explain the outcome in model.notes."""
+def _expr_metal_count(e):
+    if e is None:
+        return 0
+    if e[0] == "s":
+        return 1
+    if e[0] == "g":
+        return 0
+    if e[0] == "u":
+        return sum(_expr_metal_count(k) for k in e[1])
+    if e[0] == "d":
+        return _expr_metal_count(e[1])
+    return 0
+
+
+def _expr_cutter_count(e):
+    if e is None or e[0] == "s":
+        return 0
+    if e[0] == "g":
+        return 1
+    if e[0] == "u":
+        return sum(_expr_cutter_count(k) for k in e[1])
+    if e[0] == "d":
+        return _expr_cutter_count(e[1]) + _expr_metal_count(e[2]) + _expr_cutter_count(e[2])
+    return 0
+
+
+def _bbox_overlap(a, b):
+    return all(a[i] <= b[i + 3] and b[i] <= a[i + 3] for i in range(3))
+
+
+def _expr_all_single_metal_leaves(e):
+    """True when `e` is a union (possibly nested) of items each carrying at most one metal solid."""
+    if e is None:
+        return False
+    if e[0] == "s":
+        return True
+    if e[0] == "d":
+        return _expr_metal_count(e[1]) <= 1
+    if e[0] == "u":
+        kids = [k for k in e[1] if k is not None]
+        return bool(kids) and all(_expr_all_single_metal_leaves(k) for k in kids)
+    return False
+
+
+def _merge_parts(parts_list):
+    """Combine multiple independent single-shell openNURBS `parts` tuples into one multi-shell tuple."""
+    c2_all, c3_all, srf_all = [], [], []
+    v_all, e_all, t_all, l_all, f_all = [], [], [], [], []
+    for c2, c3, srf, verts, edges, trims, loops, faces in parts_list:
+        c2o, c3o, so = len(c2_all), len(c3_all), len(srf_all)
+        vo, eo, to, lo, fo = len(v_all), len(e_all), len(t_all), len(l_all), len(f_all)
+        c2_all.extend(c2)
+        c3_all.extend(c3)
+        srf_all.extend(srf)
+        for p, eis, tol in verts:
+            v_all.append([p, [ei + eo for ei in eis], tol])
+        for ci, dom, (va, vb), tis, tol in edges:
+            e_all.append([ci + c3o, dom, (va + vo, vb + vo), [ti + to for ti in tis], tol])
+        for ci, dom, ei, (va, vb), rev3, typ, iso, li in trims:
+            t_all.append([ci + c2o, dom, ei + eo if ei >= 0 else -1, (va + vo, vb + vo), rev3, typ, iso, li + lo])
+        for tis, ltyp, fi in loops:
+            l_all.append(([ti + to for ti in tis], ltyp, fi + fo))
+        for lis, si, rev in faces:
+            f_all.append(([li + lo for li in lis], si + so, rev))
+    return (c2_all, c3_all, srf_all, v_all, e_all, t_all, l_all, f_all)
+
+
+def _eval_expr_manifold(model, expr, per_span=PER_SPAN, salt=0, surf_cache=None):
+    """Evaluate a CSG expression tree to (manifold, surfs_dict, dup_count) using optional memo caches."""
+    surfs = {}
+    copies = [0]
+    if surf_cache is None:
+        surf_cache = {}
+
+    def leaf(idx):
+        key = (idx, per_span, salt)
+        if key not in surf_cache:
+            try:
+                sf = Surf(model.items[idx], per_span, turn=idx + 1 + 13 * salt)
+                man = sf.manifold()
+            except NotSolid:
+                surf_cache[key] = (None, None)
+            else:
+                surf_cache[key] = (sf, man)
+        sf, man = surf_cache[key]
+        if man is None:
+            return None
+        surfs[man.original_id()] = sf
+        return man
+
+    def build(e):
+        if e is None:
+            return None
+        if e[0] == "s":
+            return leaf(e[1])
+        if e[0] == "g":
+            return leaf(e[2])
+        if e[0] == "u":
+            parts = [p for p in (build(k) for k in e[1]) if p is not None]
+            if not parts:
+                return None
+            parts = _drop_copies(parts, copies)
+            return parts[0] if len(parts) == 1 else _m.Manifold.batch_boolean(parts, _m.OpType.Add)
+        a, b = build(e[1]), build(e[2])
+        if a is None:
+            return None
+        return a if b is None else a - b
+
+    man = build(expr)
+    return man, surfs, copies[0]
+
+
+def _pair_overlapping_leaves(kids, eval_man_fn, min_frac=0.25, max_other_frac=0.10):
+    """Pair standalone single-metal leaf siblings in a UNION when a smaller leaf is substantially overlapped
+    (>= min_frac of its volume) by one unique larger sibling and negligibly (< max_other_frac) by all others."""
+    leaf_idxs = [i for i, k in enumerate(kids) if k is not None and k[0] == "s"]
+    if len(leaf_idxs) < 2:
+        return list(kids)
+    mans = {i: eval_man_fn(kids[i]) for i in range(len(kids))}
+    vols = {i: (m.volume() if m is not None and not m.is_empty() else 0.0) for i, m in mans.items()}
+    bbs = {i: (m.bounding_box() if m is not None and not m.is_empty() else None) for i, m in mans.items()}
+    absorbed = {}
+    for i in leaf_idxs:
+        vi, mi, bi = vols[i], mans[i], bbs[i]
+        if mi is None or vi <= 1e-9 or bi is None:
+            continue
+        hits = []
+        for j in range(len(kids)):
+            if j == i or mans[j] is None or bbs[j] is None or vols[j] <= vi:
+                continue
+            if not _bbox_overlap(bi, bbs[j]):
+                continue
+            ov = (mi ^ mans[j]).volume()
+            frac = ov / vi
+            if frac >= max_other_frac:
+                hits.append((j, frac))
+        if len(hits) == 1 and hits[0][1] >= min_frac and kids[hits[0][0]][0] == "s":
+            absorbed[i] = hits[0][0]
+    if not absorbed:
+        return list(kids)
+    grouped = collections.defaultdict(list)
+    for src, dst in absorbed.items():
+        grouped[dst].append(src)
+    out = []
+    for i, k in enumerate(kids):
+        if i in absorbed:
+            continue
+        if i in grouped:
+            out.append(("u", [kids[s] for s in grouped[i]] + [k]))
+        else:
+            out.append(k)
+    return out
+
+
+def decompose_components(model, per_span=PER_SPAN, eval_cache=None):
+    """Generically decompose model.tree into logical component expressions.
+
+    Rules (category-agnostic, zero hard-coded IDs or coordinates):
+      - Unwrap single-child UNION wrappers.
+      - Push ancestor SUB ('d') cutters distributively into UNION children using evaluated
+        Manifold bounding-box overlap (not control-net phantom bboxes).
+      - Stop descending at SUB ('d') boundaries (unless its body is a composite UNION of
+        nested groups with > 6 metal items), at small UNION leaves (<= 3 metal items), and
+        at disjoint multi-item single-metal leaf arrays (>= 4 items, shells == metal count).
+      - Inside mixed UNION nodes, pair standalone single-metal leaves that overlap a unique
+        larger sibling by >= 25% of their volume.
+
+    Returns list of {"name", "path", "expr", "metal_count", "cutter_count", "anc_cutters", "is_array"}.
+    """
+    if not AVAILABLE or not getattr(model, "tree", None):
+        return []
+    surf_cache = {} if eval_cache is None else eval_cache
+
+    def eval_man(e):
+        m, _, _ = _eval_expr_manifold(model, e, per_span=per_span, salt=0, surf_cache=surf_cache)
+        return m
+
+    def eval_bb(e):
+        m = eval_man(e)
+        return m.bounding_box() if m is not None and not m.is_empty() else None
+
+    def apply_anc(node, anc_list):
+        if not anc_list:
+            return node, 0
+        nbb = eval_bb(node)
+        if nbb is None:
+            return node, 0
+        active = []
+        for c_expr, c_bb in anc_list:
+            if c_bb is not None and _bbox_overlap(nbb, c_bb):
+                active.append(c_expr)
+        if not active:
+            return node, 0
+        cut_e = active[0] if len(active) == 1 else ("u", active)
+        return ("d", node, cut_e), len(active)
+
+    specs = []
+
+    def walk(node, path, anc_list):
+        if node is None:
+            return
+        op = node[0]
+        mc = _expr_metal_count(node)
+        if mc == 0:
+            return
+        if op == "u":
+            kids = [k for k in node[1] if k is not None and _expr_metal_count(k) > 0]
+            if not kids:
+                return
+            if len(kids) == 1:
+                walk(kids[0], f"{path}/u0", anc_list)
+                return
+            if mc <= 3:
+                full, n_anc = apply_anc(node, anc_list)
+                specs.append((path, full, mc, _expr_cutter_count(full), n_anc, False))
+                return
+            if mc >= 4 and _expr_all_single_metal_leaves(node):
+                m_arr = eval_man(node)
+                if m_arr is not None and not m_arr.is_empty() and len(m_arr.decompose()) == mc:
+                    full, n_anc = apply_anc(node, anc_list)
+                    specs.append((path, full, mc, _expr_cutter_count(full), n_anc, True))
+                    return
+            # Mixed or composite UNION: pair heavily overlapping standalone leaves, then descend
+            paired = _pair_overlapping_leaves(kids, eval_man)
+            for idx, k in enumerate(paired):
+                kpath = f"{path}/c{idx}"
+                if k[0] == "u" and len(k[1]) == 2 and all(x[0] == "s" for x in k[1]):
+                    # Newly paired (e.g., cap + shaft) or existing 2-leaf UNION stays together
+                    full, n_anc = apply_anc(k, anc_list)
+                    specs.append((kpath, full, _expr_metal_count(k), _expr_cutter_count(full), n_anc, False))
+                else:
+                    walk(k, kpath, anc_list)
+            return
+        if op == "d":
+            body, cut = node[1], node[2]
+            if (body[0] == "u" and mc > 6
+                    and any(k is not None and k[0] in ("u", "d") for k in body[1])):
+                new_cuts = list(cut[1]) if cut[0] == "u" else [cut]
+                new_anc = list(anc_list) + [(c, eval_bb(c)) for c in new_cuts if c is not None]
+                for idx, k in enumerate(body[1]):
+                    if k is not None and _expr_metal_count(k) > 0:
+                        walk(k, f"{path}/a/u{idx}", new_anc)
+                return
+            full, n_anc = apply_anc(node, anc_list)
+            specs.append((path, full, mc, _expr_cutter_count(full), n_anc, False))
+            return
+        # Single leaf solid ("s")
+        full, n_anc = apply_anc(node, anc_list)
+        specs.append((path, full, mc, _expr_cutter_count(full), n_anc, False))
+
+    for n, top in enumerate(model.tree):
+        walk(top, f"t{n}", [])
+
+    out = []
+    for idx, (path, expr, mc, cc, n_anc, is_arr) in enumerate(specs, 1):
+        out.append({
+            "name": f"Component_{idx:02d}",
+            "path": path,
+            "expr": expr,
+            "metal_count": mc,
+            "cutter_count": cc,
+            "anc_cutters": n_anc,
+            "is_array": is_arr,
+        })
+    return out
+
+
+def _build_piece_parts(piece, surfs, refine):
+    me = piece.to_mesh64()
+    P = np.asarray(me.vert_properties, float)
+    T = np.asarray(me.tri_verts, np.int64)
+    pid = _pids(len(P), me.merge_from_vert, me.merge_to_vert)
+    ri = np.asarray(me.run_index, np.int64)
+    ro = np.asarray(me.run_original_id, np.int64)
+    tsid = np.zeros(len(T), np.int64)
+    for r in range(len(ro)):
+        tsid[ri[r] // 3:ri[r + 1] // 3] = ro[r]
+    return build_brep(P, T, pid, tsid, surfs, refine)
+
+
+def cut_components(model, per_span=PER_SPAN, progress=None, refine=True):
+    """Build logical closed component Breps (with Stage A render meshes and Stage B tolerances)
+    for the Metal_Components layer without unioning overlapping sub-assemblies together."""
+    if not AVAILABLE or not getattr(model, "tree", None):
+        return []
+    eval_cache = {}
+    specs = decompose_components(model, per_span=per_span, eval_cache=eval_cache)
+    attempts = [(per_span, 0)]
+    for ps_try in (max(per_span * 2, 12), max(per_span * 3, 16)):
+        if ps_try > per_span:
+            attempts.append((ps_try, 0))
+    for s_try in range(1, max(1, TRIES)):
+        attempts.append((max(per_span * 2, 12), s_try))
+
+    def _attempt(sp, ps_try, salt_try):
+        rec = {
+            "name": sp["name"],
+            "path": sp["path"],
+            "metal_count": sp["metal_count"],
+            "cutter_count": sp["cutter_count"],
+            "anc_cutters": sp["anc_cutters"],
+            "is_array": sp["is_array"],
+            "brep": None,
+            "ok": False,
+            "report": "",
+            "stats": {},
+            "volume": 0.0,
+            "shells": 0,
+        }
+        man, surfs, dup_drop = _eval_expr_manifold(model, sp["expr"], per_span=ps_try, salt=salt_try, surf_cache=eval_cache)
+        if man is None or man.is_empty():
+            rec["report"] = "empty solid"
+            return [rec], False
+        pieces = []
+        for piece in man.decompose():
+            bb = piece.bounding_box()
+            ext = max(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2], 1e-12)
+            if piece.volume() < 1e-9 * ext ** 3 or min(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]) < 1e-7 * ext:
+                continue
+            pieces.append(piece)
+        if not pieces:
+            rec["report"] = "no non-degenerate shells"
+            return [rec], False
+        rec["volume"] = float(sum(p.volume() for p in pieces))
+        rec["shells"] = len(pieces)
+        if len(pieces) == 1:
+            parts, st = _build_piece_parts(pieces[0], surfs, refine)
+            st["copies"] = dup_drop
+            st["per_span"] = ps_try
+            brep, ok, log = onbrep.make_brep(*parts)
+            missed = []
+            if ok and brep is not None:
+                rm = rendermesh.attach_from_parts(brep, parts)
+                st["render_mesh"] = rm
+                missed = rm.get("missed", [])
+            rec.update(brep=brep, ok=bool(ok and brep is not None), report=log, stats=st)
+            return [rec], bool(rec["ok"] and not missed)
+        # Build each shell individually first so _prune_void_shells never drops small (<=4 face) array solids.
+        parts_list = []
+        tot_st = {"faces": 0, "edges": 0, "vertices": 0, "trims": 0, "copies": dup_drop,
+                  "per_span": ps_try, "void_shells_pruned": 0, "mismatch_over_1um": 0, "gap": 0.0}
+        for p in pieces:
+            pp, pst = _build_piece_parts(p, surfs, refine)
+            parts_list.append(pp)
+            for k in ("faces", "edges", "vertices", "trims", "void_shells_pruned", "mismatch_over_1um"):
+                tot_st[k] += pst.get(k, 0)
+            tot_st["gap"] = max(tot_st["gap"], pst.get("gap", 0.0))
+        merged = _merge_parts(parts_list)
+        brep, ok, log = onbrep.make_brep(*merged, max_fix=max(400, len(merged[5])))
+        if ok and brep is not None:
+            rm = rendermesh.attach_from_parts(brep, merged)
+            tot_st["render_mesh"] = rm
+            rec.update(brep=brep, ok=True, report=log, stats=tot_st)
+            return [rec], not rm.get("missed")
+        # Fallback: emit separate valid closed Breps if combined multi-shell validation fails.
+        sub_out = []
+        all_clean = True
+        for pi, (p, pp) in enumerate(zip(pieces, parts_list), 1):
+            sub_brep, sub_ok, sub_log = onbrep.make_brep(*pp)
+            sub_st = {"faces": len(pp[7]), "edges": len(pp[4]), "vertices": len(pp[3]),
+                      "trims": len(pp[5]), "copies": dup_drop, "per_span": ps_try}
+            missed = []
+            if sub_ok and sub_brep is not None:
+                rm = rendermesh.attach_from_parts(sub_brep, pp)
+                sub_st["render_mesh"] = rm
+                missed = rm.get("missed", [])
+            ok_flag = bool(sub_ok and sub_brep is not None)
+            all_clean = all_clean and ok_flag and not missed
+            sub_out.append({
+                **rec,
+                "name": f"{sp['name']}_s{pi}",
+                "brep": sub_brep,
+                "ok": ok_flag,
+                "report": sub_log or log,
+                "stats": sub_st,
+                "volume": float(p.volume()),
+                "shells": 1,
+            })
+        return sub_out, all_clean
+
+    out = []
+    for si, sp in enumerate(specs):
+        if progress:
+            progress(si, len(specs))
+        best_recs, best_ok = None, False
+        for ps_try, salt_try in attempts:
+            try:
+                recs, clean = _attempt(sp, ps_try, salt_try)
+            except (CutError, KeyError, ValueError, IndexError) as ex:
+                recs = [{
+                    "name": sp["name"], "path": sp["path"], "metal_count": sp["metal_count"],
+                    "cutter_count": sp["cutter_count"], "anc_cutters": sp["anc_cutters"],
+                    "is_array": sp["is_array"], "brep": None, "ok": False,
+                    "report": "%s: %s" % (type(ex).__name__, ex), "stats": {}, "volume": 0.0, "shells": 0,
+                }]
+                clean = False
+            if clean:
+                best_recs, best_ok = recs, True
+                break
+            if best_recs is None or sum(r["ok"] for r in recs) > sum(r["ok"] for r in best_recs):
+                best_recs = recs
+        out.extend(best_recs)
+    return out
+
+
+def apply(model, per_span=PER_SPAN, progress=None, build_components=True):
+    """Attach model.nurbs (Final_Solid) and optional model.components (Metal_Components) and note the outcome."""
     if getattr(model, "nurbs", None) is not None or not getattr(model, "tree", None):
         return
     if not AVAILABLE:
@@ -2292,9 +2697,24 @@ def apply(model, per_span=PER_SPAN, progress=None):
     p50 = max([r["stats"].get("mismatch_p50", 0.0) for r in good] or [0.0])
     note = (f"Final_Solid: {len(good)} of {len(res)} pieces are closed NURBS polysurfaces ({faces} trimmed faces, "
             f"checked valid by openNURBS, median edge mismatch {p50:.2e} mm, max {max(gap, 1e-6):.2g} mm) on the layer 'Final_Solid'")
-    copies = max([r["stats"].get("copies", 0) for r in res] or [0])
+    copies = max([r["stats"].get("copies", 0) for r in res] or [0.0])
     if copies:
         note += f"; {copies} shapes that are copies lying on their original were joined as one"
     if len(good) < len(res):
         note += f"; {len(res) - len(good)} pieces could not be built as NURBS"
     model.notes.append(note)
+    if build_components:
+        try:
+            comps = cut_components(model, per_span=per_span)
+        except Exception as ex:
+            model.notes.append(f"Metal_Components could not be built ({ex}); keeping untrimmed input surfaces")
+            return
+        good_c = [c for c in comps if c["ok"]]
+        if good_c:
+            model.components = comps
+            c_faces = sum(c["stats"].get("faces", 0) for c in good_c)
+            c_shells = sum(c.get("shells", 1) for c in good_c)
+            model.notes.append(
+                f"Metal_Components: {len(good_c)} of {len(comps)} editable component Breps "
+                f"({c_shells} closed shells, {c_faces} trimmed faces) on hidden layer 'Metal_Components'"
+            )

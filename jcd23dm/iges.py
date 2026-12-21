@@ -42,6 +42,7 @@ class Model:
     tree: list = field(default_factory=list)  # optional boolean tree over item indexes (see solid.cut)
     cut_mesh: list | None = None  # optional [(V, F), ...]: metal with the cutters subtracted, one mesh per object
     nurbs: list | None = None  # optional nurbscut.cut() result: the same cut as NURBS polysurfaces (Breps)
+    components: list | None = None  # optional nurbscut.cut_components() result: closed component Breps
     extra: list = field(default_factory=list)  # optional meshes (layer, name, V, F): stones
     paths: dict = field(default_factory=dict)  # optional item index -> place in the boolean tree ("t0/a/u1")
 
@@ -312,6 +313,7 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
     f.Settings.ModelAngleToleranceRadians = math.radians(1.0)
     layer_ix = {}
     breps = [r for r in (model.nurbs or []) if r.get("ok") and r.get("brep") is not None]
+    comp_breps = [r for r in (model.components or []) if r.get("ok") and r.get("brep") is not None]
     if breps:
         lyr = rhino3dm.Layer()
         lyr.Name = "Final_Solid"
@@ -326,7 +328,10 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
             f.Objects.AddBrep(r["brep"], attr)
     names = list(model.layers) if len(model.layers) == len(model.items) else []
     layer_vis = {}
-    for name in dict.fromkeys(names + [x[0] for x in model.extra]):
+    all_layer_names = list(dict.fromkeys(names + [x[0] for x in model.extra]))
+    if comp_breps and "Metal_Components" not in all_layer_names:
+        all_layer_names.append("Metal_Components")
+    for name in all_layer_names:
         lyr = rhino3dm.Layer()
         lyr.Name = name
         lyr.Color = LAYER_COLORS.get(name, (128, 128, 128, 255))
@@ -335,6 +340,16 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
         lyr.SetPersistentVisibility(vis)
         layer_vis[name] = vis
         layer_ix[name] = f.Layers.Add(lyr)
+    if comp_breps:
+        mc_vis = layer_vis.get("Metal_Components", False)
+        for r in comp_breps:
+            attr = rhino3dm.ObjectAttributes()
+            attr.LayerIndex = layer_ix["Metal_Components"]
+            attr.Visible = mc_vis
+            attr.Name = r.get("name", "Component")
+            if r.get("path"):
+                attr.SetUserString("jcd_component", r["path"])
+            f.Objects.AddBrep(r["brep"], attr)
     for name, label, v, fc in model.extra:
         from .writer import mesh_to_rhino
         attr = rhino3dm.ObjectAttributes()
@@ -347,6 +362,8 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
         attr = rhino3dm.ObjectAttributes()
         if names:
             lname = model.layers[n]
+            if comp_breps and lname in ("Metal_Components", "Metal"):
+                continue  # replaced by closed component Breps on Metal_Components
             attr.LayerIndex = layer_ix[lname]
             # Mirror hidden-layer state onto ObjectAttributes.Visible so viewers that ignore
             # Layer.Visible keep only Final_Solid visible. In Rhino, unhiding those layers
