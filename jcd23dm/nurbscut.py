@@ -1586,13 +1586,213 @@ def _sample_surface_curve_3d(sf, deg, ctrl, U, n_out):
     return sf.eval(uv_u[:, 0], uv_u[:, 1])
 
 
+def _curve_params(deg, U, n_ctrl, n_min=200, n_max=1500):
+    """Parameter samples including endpoints, all interior knots (exact vertices for deg=1), and span subdivisions."""
+    t0, t1 = float(U[deg]), float(U[n_ctrl])
+    inner = [float(k) for k in U[deg + 1:n_ctrl] if t0 < float(k) < t1]
+    ks = sorted(set([t0, t1] + inner))
+    if deg == 1:
+        return np.array(ks, float)
+    n_sp = max(len(ks) - 1, 1)
+    per_sp = max(2, min(12, int(np.ceil(n_min / n_sp))))
+    parts = [np.linspace(a, b, per_sp + 1)[:-1] for a, b in zip(ks[:-1], ks[1:])]
+    parts.append(np.array([ks[-1]], float))
+    ts = np.concatenate(parts)
+    if len(ts) > n_max:
+        uq, cnt = np.unique(np.round(inner, 10), return_counts=True)
+        c0 = [float(k) for k, c in zip(uq, cnt) if c >= deg]
+        ts = np.unique(np.concatenate([np.linspace(t0, t1, n_max), np.array([t0, t1] + c0, float)]))
+    return ts
+
+
+def _sample_trim_3d_exact(sf, deg2, ctrl2, U2, bow_tol=2e-5):
+    """Evaluate a 2D trim on `sf`, keeping all knots, C0 surface crease crossings, and curved-span subdivisions."""
+    t0, t1 = float(U2[deg2]), float(U2[len(ctrl2)])
+    inner = [float(k) for k in U2[deg2 + 1:len(ctrl2)] if t0 < float(k) < t1]
+    ks = sorted(set([t0, t1] + inner))
+    ts_k = np.array(ks, float)
+    uv_k = _eval_curve_fast(deg2, ctrl2, U2, ts_k)
+    if deg2 == 1 and len(uv_k) >= 2:
+        extra = []
+        for ax in (0, 1):
+            for ck in _crease_knots(sf, ax):
+                cross = np.flatnonzero((uv_k[:-1, ax] - ck) * (uv_k[1:, ax] - ck) < -1e-16)
+                for idx in cross:
+                    al = (ck - uv_k[idx, ax]) / (uv_k[idx + 1, ax] - uv_k[idx, ax])
+                    extra.append(ks[idx] + al * (ks[idx + 1] - ks[idx]))
+        if extra:
+            ts_k = np.unique(np.concatenate([ts_k, np.array(extra, float)]))
+            uv_k = _eval_curve_fast(deg2, ctrl2, U2, ts_k)
+    if len(ts_k) < 2:
+        return ts_k, sf.eval(uv_k[:, 0], uv_k[:, 1])
+    pts_k = sf.eval(uv_k[:, 0], uv_k[:, 1])
+    tm = 0.5 * (ts_k[:-1] + ts_k[1:])
+    uvm = _eval_curve_fast(deg2, ctrl2, U2, tm)
+    ptsm = sf.eval(uvm[:, 0], uvm[:, 1])
+    sag = np.linalg.norm(ptsm - 0.5 * (pts_k[:-1] + pts_k[1:]), axis=1)
+    seg3 = np.linalg.norm(pts_k[1:] - pts_k[:-1], axis=1)
+    duv = np.linalg.norm(uv_k[1:] - uv_k[:-1], axis=1)
+    need = (sag > bow_tol) | ((deg2 > 1) & (seg3 > 0.05)) | ((duv > 0.25) & (sag > 0.5 * bow_tol))
+    if not need.any():
+        return ts_k, pts_k
+    sub_ts = []
+    for k in np.flatnonzero(need):
+        m = max(4, min(64, int(np.ceil(np.sqrt(max(float(sag[k]), 1e-12) / 1e-5) * 1.5))))
+        if seg3[k] > 0.05:
+            m = max(m, min(64, int(np.ceil(float(seg3[k]) / 0.04))))
+        sub_ts.append(np.linspace(ts_k[k], ts_k[k + 1], m + 1)[1:-1])
+    ts_all = np.unique(np.concatenate([ts_k] + sub_ts))
+    uv_all = _eval_curve_fast(deg2, ctrl2, U2, ts_all)
+    return ts_all, sf.eval(uv_all[:, 0], uv_all[:, 1])
+
+
+def _refined_pt_to_curve(A, ts_B, pts_B, eval_fn, top_k=5, rounds=2):
+    """Max distance from points `A` to continuous curve `eval_fn(t)` with local refinement on worst polyline candidates."""
+    if len(A) == 0:
+        return 0.0
+    if len(pts_B) <= 1:
+        return float(np.linalg.norm(A - pts_B[0], axis=1).max()) if len(pts_B) else 0.0
+    P = pts_B[:-1]
+    V = pts_B[1:] - P
+    vv = (V * V).sum(1) + 1e-30
+    d_poly = np.empty(len(A), float)
+    for i in range(0, len(A), 128):
+        a = A[i:i + 128]
+        w = a[:, None, :] - P[None, :, :]
+        t = np.clip((w * V[None, :, :]).sum(-1) / vv[None, :], 0.0, 1.0)
+        proj = P[None, :, :] + t[:, :, None] * V[None, :, :]
+        d_poly[i:i + len(a)] = np.sqrt(((a[:, None, :] - proj) ** 2).sum(-1)).min(1)
+    mx_poly = float(d_poly.max())
+    if mx_poly <= 1e-7:
+        return mx_poly
+    order = np.argsort(d_poly)[::-1][:top_k]
+    best = 0.0
+    for idx in order:
+        if d_poly[idx] <= best:
+            break
+        p = A[idx]
+        w = p - P
+        u = np.clip((w * V).sum(1) / vv, 0.0, 1.0)
+        k = int(((w - u[:, None] * V) ** 2).sum(1).argmin())
+        a0, b0 = float(ts_B[k]), float(ts_B[k + 1])
+        d_ex = float(d_poly[idx])
+        for _ in range(rounds):
+            ts = np.linspace(a0, b0, 13)
+            pts = eval_fn(ts)
+            P2, V2 = pts[:-1], pts[1:] - pts[:-1]
+            vv2 = (V2 * V2).sum(1) + 1e-30
+            w2 = p - P2
+            u2 = np.clip((w2 * V2).sum(1) / vv2, 0.0, 1.0)
+            d2 = ((w2 - u2[:, None] * V2) ** 2).sum(1)
+            j = int(d2.argmin())
+            d_ex = float(np.sqrt(d2[j]))
+            a0, b0 = float(ts[j]), float(ts[j + 1])
+        best = max(best, d_ex)
+    return best
+
+
+def _edge_curve_dev(sf0, c20, c3_info, sf1=None, c21=None):
+    """Exact knot/crease/bow-aware bidirectional Hausdorff deviation (t->c, c->t) and face-vs-face d_ff."""
+    deg3, ctrl3, U3 = c3_info
+    ts3 = _curve_params(deg3, U3, len(ctrl3))
+    pts3 = _eval_curve_fast(deg3, ctrl3, U3, ts3)
+    fn3 = lambda ts: _eval_curve_fast(deg3, ctrl3, U3, ts)
+
+    deg20, ctrl20, U20 = c20
+    ts0, pts0 = _sample_trim_3d_exact(sf0, deg20, ctrl20, U20)
+    fn0 = lambda ts: sf0.eval(*_eval_curve_fast(deg20, ctrl20, U20, ts).T)
+
+    dev_tc = _refined_pt_to_curve(pts0, ts3, pts3, fn3)
+    dev_ct = _refined_pt_to_curve(pts3, ts0, pts0, fn0)
+    dff = 0.0
+    if sf1 is not None and c21 is not None:
+        deg21, ctrl21, U21 = c21
+        ts1, pts1 = _sample_trim_3d_exact(sf1, deg21, ctrl21, U21)
+        fn1 = lambda ts: sf1.eval(*_eval_curve_fast(deg21, ctrl21, U21, ts).T)
+        dev_tc = max(dev_tc, _refined_pt_to_curve(pts1, ts3, pts3, fn3))
+        dev_ct = max(dev_ct, _refined_pt_to_curve(pts3, ts1, pts1, fn1))
+        dff = max(
+            _refined_pt_to_curve(pts0, ts1, pts1, fn1),
+            _refined_pt_to_curve(pts1, ts0, pts0, fn0),
+        )
+    return max(dev_tc, dev_ct), dff
+
+
+def _refine_bowed_trim_uv(sf, ctrl2, iso, deg3, ctrl3, U3, thresh=5e-4, max_rounds=3, max_add=256):
+    """Subdivide degree-1 trim UV spans that bow off `C3` (e.g., polar flat caps) by projecting onto `sf`.
+
+    Endpoints remain bit-for-bit identical so Brep loop closure is preserved.
+    """
+    if iso in (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO) or len(ctrl2) < 2:
+        return None
+    ts3 = _curve_params(deg3, U3, len(ctrl3))
+    pts3 = _eval_curve_fast(deg3, ctrl3, U3, ts3)
+    fn3 = lambda ts: _eval_curve_fast(deg3, ctrl3, U3, ts)
+    uv = np.asarray(ctrl2, float).copy()
+    added = 0
+    for _ in range(max_rounds):
+        if added >= max_add:
+            break
+        uvm = 0.5 * (uv[:-1] + uv[1:])
+        pm = sf.eval(uvm[:, 0], uvm[:, 1])
+        pa = sf.eval(uv[:-1, 0], uv[:-1, 1])
+        pb = sf.eval(uv[1:, 0], uv[1:, 1])
+        bow = np.linalg.norm(pm - 0.5 * (pa + pb), axis=1)
+        cand = np.flatnonzero(bow > thresh)
+        if not len(cand):
+            break
+        # Find spans whose UV midpoint actually drifts off C3 (skip spans already sitting on C3)
+        P = pts3[:-1]
+        V = pts3[1:] - P
+        vv = (V * V).sum(1) + 1e-30
+        ins = {}
+        for k in cand:
+            if added + len(ins) >= max_add:
+                break
+            w = pm[k] - P
+            u = np.clip((w * V).sum(1) / vv, 0.0, 1.0)
+            d2 = ((w - u[:, None] * V) ** 2).sum(1)
+            j = int(d2.argmin())
+            d_old = float(np.sqrt(d2[j]))
+            if d_old <= thresh:
+                continue
+            # Project the nearest point on C3 (and midpoint seed) onto the same subpatch of `sf`
+            x_tgt = P[j] + u[j] * V[j]
+            lo, hi = _subpatch_bounds(sf, uv[k], uv[k + 1], iso)
+            seeds = np.array([uvm[k], 0.75 * uv[k] + 0.25 * uv[k + 1], 0.25 * uv[k] + 0.75 * uv[k + 1]], float)
+            s_idx = np.zeros(len(seeds), int)
+            proj_uv = _project_grouped(
+                [sf], s_idx, np.repeat(x_tgt[None, :], len(seeds), axis=0),
+                seeds, np.repeat(lo[None, :], len(seeds), axis=0), np.repeat(hi[None, :], len(seeds), axis=0),
+                rounds=12,
+            )
+            proj_x = sf.eval(proj_uv[:, 0], proj_uv[:, 1])
+            d_to_tgt = np.linalg.norm(proj_x - x_tgt, axis=1)
+            bi = int(d_to_tgt.argmin())
+            cand_uv = proj_uv[bi]
+            # Verify the new point strictly improves distance to C3 over the unsubdivided midpoint
+            d_new = _refined_pt_to_curve(proj_x[bi:bi + 1], ts3, pts3, fn3, top_k=1, rounds=2)
+            if d_new < 0.8 * d_old and min(np.linalg.norm(cand_uv - uv[k]), np.linalg.norm(cand_uv - uv[k + 1])) > 1e-10:
+                ins[int(k)] = cand_uv
+        if not ins:
+            break
+        out = [uv[0]]
+        for k in range(len(uv) - 1):
+            if k in ins:
+                out.append(ins[k])
+                added += 1
+            out.append(uv[k + 1])
+        uv = np.asarray(out, float)
+    return uv if added else None
+
+
 def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, Xp, stats):
     """Solve true surface-surface intersections along all edges, fit degree-3 NURBS curves, and set per-edge tolerances."""
     TOL_MIN = 1e-6
     f_of_trim = {ti: fi for fi, (llis, _, _) in enumerate(faces) for li in llis for ti in loops[li][0]}
     vert_max_tol = [TOL_MIN] * len(verts)
 
-    # 1. Exact smooth degree-3 3D curves for SEAM edges
+    # 1. Exact smooth degree-3 3D curves for SEAM edges (including interior C0 surface crease knots)
     edge_chains = {}
     orig_chains = {}
     for ei, e in enumerate(edges):
@@ -1605,8 +1805,19 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
         if ttyp == onbrep.SEAM:
             u0 = trim_raw_uv[t0]
             ua, ub = u0[0], u0[-1]
-            al = np.linspace(0.0, 1.0, 65)[:, None]
-            uvs = (1.0 - al) * ua + al * ub
+            al = np.linspace(0.0, 1.0, 65)
+            extra_al = []
+            for ax in (0, 1):
+                du_ax = float(ub[ax] - ua[ax])
+                if abs(du_ax) <= 1e-12:
+                    continue
+                for ck in _crease_knots(sf0, ax):
+                    f_al = (ck - float(ua[ax])) / du_ax
+                    if 1e-9 < f_al < 1.0 - 1e-9:
+                        extra_al.append(f_al)
+            if extra_al:
+                al = np.unique(np.concatenate([al, np.array(extra_al, float)]))
+            uvs = (1.0 - al[:, None]) * ua + al[:, None] * ub
             Xs = sf0.eval(uvs[:, 0], uvs[:, 1])
             if np.linalg.norm(Xs[-1] - Xa) + np.linalg.norm(Xs[0] - Xb) < np.linalg.norm(Xs[0] - Xa) + np.linalg.norm(Xs[-1] - Xb):
                 Xs = Xs[::-1]
@@ -1621,8 +1832,9 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                 b3, dom3, deg3, ctrl3, U3 = _fit_nurbs_curve(Xs, 3, tol_s=1e-5, tol_m=5e-5)
             c3[e[0]] = b3
             e[1] = dom3
-            C3_e = _eval_curve_fast(deg3, ctrl3, U3, np.linspace(U3[deg3], U3[len(ctrl3)], 129))
-            tol_e = max(_pt_to_poly_dist(Xs, C3_e), end_gap, TOL_MIN)
+            _, _, sdeg, sctrl, sU = _make_poly_curve(np.vstack([ua, ub]), 2)
+            dev_h, _ = _edge_curve_dev(sf0, (sdeg, sctrl, sU), (deg3, ctrl3, U3))
+            tol_e = max(dev_h, end_gap, TOL_MIN)
             e[4] = tol_e
             vert_max_tol[va] = max(vert_max_tol[va], end_gap, TOL_MIN)
             vert_max_tol[vb] = max(vert_max_tol[vb], end_gap, TOL_MIN)
@@ -1824,9 +2036,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
         n_chk = max(240, min(600, len(XM) * 3))
         S0_e = _sample_surface_curve_3d(sf0, deg20, ctrl20, U20, n_chk)
         S1_e = _sample_surface_curve_3d(sf1, deg21, ctrl21, U21, n_chk)
-        C3_e = _eval_curve_fast(deg3, ctrl3, U3, np.linspace(U3[deg3], U3[len(ctrl3)], n_chk))
         dff_new = max(_pt_to_poly_dist(S0_e, S1_e), _pt_to_poly_dist(S1_e, S0_e))
-        dfc_new = max(_pt_to_poly_dist(S0_e, C3_e), _pt_to_poly_dist(S1_e, C3_e))
 
         # Monotone quality guard: check pre-SSI baseline if residual exceeds 0.001 mm
         if dff_new > 1e-3:
@@ -1838,19 +2048,41 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
             oS1 = _sample_surface_curve_3d(sf1, odeg1, octrl1, oU1, n_chk)
             dff_old = max(_pt_to_poly_dist(oS0, oS1), _pt_to_poly_dist(oS1, oS0))
             if dff_old + 1e-6 < dff_new:
-                oC3 = _eval_curve_fast(odeg3, octrl3, oU3, np.linspace(oU3[odeg3], oU3[len(octrl3)], n_chk))
-                dfc_new = max(_pt_to_poly_dist(oS0, oC3), _pt_to_poly_dist(oS1, oC3))
-                dff_new = dff_old
+                dev_h, dff_exact = _edge_curve_dev(sf0, (odeg0, octrl0, oU0), (odeg3, octrl3, oU3), sf1, (odeg1, octrl1, oU1))
                 end_gap = max(
                     float(np.linalg.norm(P0_s[0] - Xa)), float(np.linalg.norm(P1_s[0] - Xa)),
                     float(np.linalg.norm(P0_s[-1] - Xb)), float(np.linalg.norm(P1_s[-1] - Xb)),
                 )
-                tol_e = max(dfc_new, 0.5 * dff_new, end_gap, TOL_MIN)
+                tol_e = max(dev_h, 0.5 * dff_exact, end_gap, TOL_MIN)
                 e[4] = tol_e
                 vert_max_tol[va] = max(vert_max_tol[va], end_gap, TOL_MIN)
                 vert_max_tol[vb] = max(vert_max_tol[vb], end_gap, TOL_MIN)
-                edge_mismatches.append(dff_new)
+                edge_mismatches.append(dff_old)
                 continue
+
+        # Refit degree-1 trims whose UV spans bow off C3 (e.g., polar flat caps) before measuring honest tolerance
+        dev_h, dff_exact = _edge_curve_dev(sf0, (deg20, ctrl20, U20), (deg3, ctrl3, U3), sf1, (deg21, ctrl21, U21))
+        if dev_h > 5e-4 and (deg20 == 1 or deg21 == 1):
+            nb20 = (b20, dom20, deg20, ctrl20, U20)
+            nb21 = (b21, dom21, deg21, ctrl21, U21)
+            changed = False
+            if deg20 == 1:
+                ru0 = _refine_bowed_trim_uv(sf0, ctrl20, iso0, deg3, ctrl3, U3)
+                if ru0 is not None:
+                    nb20 = _make_poly_curve(ru0, 2)
+                    changed = True
+            if deg21 == 1:
+                ru1 = _refine_bowed_trim_uv(sf1, ctrl21, iso1, deg3, ctrl3, U3)
+                if ru1 is not None:
+                    nb21 = _make_poly_curve(ru1, 2)
+                    changed = True
+            if changed:
+                ndev, ndff = _edge_curve_dev(sf0, nb20[2:], (deg3, ctrl3, U3), sf1, nb21[2:])
+                if ndev < dev_h and ndff <= dff_exact + 1e-6:
+                    b20, dom20, deg20, ctrl20, U20 = nb20
+                    b21, dom21, deg21, ctrl21, U21 = nb21
+                    dev_h, dff_exact = ndev, ndff
+                    dff_new = min(dff_new, ndff)
 
         c3[e[0]] = b3
         e[1] = dom3
@@ -1861,7 +2093,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
 
         end_a = max(float(np.linalg.norm(P0_s[0] - Xa)), float(np.linalg.norm(P1_s[0] - Xa)))
         end_b = max(float(np.linalg.norm(P0_s[-1] - Xb)), float(np.linalg.norm(P1_s[-1] - Xb)))
-        tol_e = max(dfc_new, 0.5 * dff_new, end_a, end_b, TOL_MIN)
+        tol_e = max(dev_h, 0.5 * dff_exact, end_a, end_b, TOL_MIN)
         e[4] = tol_e
         vert_max_tol[va] = max(vert_max_tol[va], end_a, TOL_MIN)
         vert_max_tol[vb] = max(vert_max_tol[vb], end_b, TOL_MIN)
