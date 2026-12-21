@@ -42,7 +42,7 @@ body, c1, c2 = (0, 0, 3, -1, 1), (1.5, 0, 0.5, -2, 2), (-1.5, 0, 0.5, -2, 2)
 raw = jcd.MAGIC + b"SIGN" + group(jcd.BOOL_SUBTRACT, 0) + tube(*body) + tube(*c1) + tube(*c2, closes=1)
 m = jcd.read_jcd(raw)
 assert m is not None and len(m.items) == 3, m
-assert m.layers == ["Metal", "Cutters", "Cutters"], m.layers
+assert m.layers == ["Metal_Components", "Cutters", "Cutters"], m.layers
 assert m.tree == [("d", ("s", 0), ("u", [("s", 1), ("s", 2)]))], m.tree
 assert any("more than one cutter" in n for n in m.notes), m.notes
 if solid.AVAILABLE:
@@ -56,11 +56,11 @@ if solid.AVAILABLE:
 # the usual two children read as before
 raw2 = jcd.MAGIC + b"SIGN" + group(jcd.BOOL_SUBTRACT, 0) + tube(*body) + tube(*c1, closes=1)
 m2 = jcd.read_jcd(raw2)
-assert m2.layers == ["Metal", "Cutters"] and m2.tree == [("d", ("s", 0), ("s", 1))], (m2.layers, m2.tree)
+assert m2.layers == ["Metal_Components", "Cutters"] and m2.tree == [("d", ("s", 0), ("s", 1))], (m2.layers, m2.tree)
 assert not any("more than one cutter" in n for n in m2.notes)
 
 # a plain group joins its children
 raw3 = jcd.MAGIC + b"SIGN" + group(2, 0) + tube(*body) + tube(*c1) + tube(*c2, closes=1)
 m3 = jcd.read_jcd(raw3)
-assert m3.layers == ["Metal"] * 3 and m3.tree == [("u", [("s", 0), ("s", 1), ("s", 2)])], (m3.layers, m3.tree)
+assert m3.layers == ["Metal_Components"] * 3 and m3.tree == [("u", [("s", 0), ("s", 1), ("s", 2)])], (m3.layers, m3.tree)
 print("JCD CHECKS PASSED")

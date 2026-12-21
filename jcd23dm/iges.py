@@ -19,7 +19,14 @@ UNITS = {
     1: rhino3dm.UnitSystem.Inches, 2: rhino3dm.UnitSystem.Millimeters, 4: rhino3dm.UnitSystem.Feet,
     6: rhino3dm.UnitSystem.Meters, 7: rhino3dm.UnitSystem.Kilometers, 10: rhino3dm.UnitSystem.Centimeters,
 }
-LAYER_COLORS = {"Cut result": (224, 169, 58, 255), "Metal": (224, 169, 58, 255), "Cutters": (214, 69, 65, 255), "Stones": (70, 160, 230, 255)}
+LAYER_COLORS = {
+    "Final_Solid": (224, 169, 58, 255),
+    "Metal_Components": (224, 169, 58, 255),
+    "Metal": (224, 169, 58, 255),
+    "Cutters": (214, 69, 65, 255),
+    "Curves": (90, 130, 200, 255),
+    "Stones": (70, 160, 230, 255),
+}
 NAMES = {100: "arc", 102: "composite curve", 106: "polyline", 110: "line", 116: "point", 126: "NURBS curve",
          128: "NURBS surface", 143: "bounded surface", 144: "trimmed surface"}
 
@@ -297,41 +304,30 @@ def _circle_nurbs(three):
 
 def to_3dm(model: Model, path: str, version: int | None = None) -> None:
     if version is None:
-        # Large meshes: the Rhino 5 format writes several times faster than 6+ and holds the same
-        # layers, meshes and NURBS; every later Rhino opens it.
-        version = 5 if model.cut_mesh is not None else 7
+        version = 7
     f = rhino3dm.File3dm()
     f.Settings.ModelUnitSystem = UNITS.get(model.units, rhino3dm.UnitSystem.Millimeters)
+    f.Settings.ModelAbsoluteTolerance = 0.001
+    f.Settings.ModelRelativeTolerance = 0.01
+    f.Settings.ModelAngleToleranceRadians = math.radians(1.0)
     layer_ix = {}
     breps = [r for r in (model.nurbs or []) if r.get("ok") and r.get("brep") is not None]
     if breps:
         lyr = rhino3dm.Layer()
-        lyr.Name = "NURBS result"
-        lyr.Color = LAYER_COLORS["Metal"]
+        lyr.Name = "Final_Solid"
+        lyr.Color = LAYER_COLORS["Final_Solid"]
         attr = rhino3dm.ObjectAttributes()
         attr.LayerIndex = f.Layers.Add(lyr)
         for k, r in enumerate(breps):
             attr.Name = f"polysurface {k + 1}"
             f.Objects.AddBrep(r["brep"], attr)
-    if model.cut_mesh is not None:
-        from .writer import mesh_to_rhino
-        lyr = rhino3dm.Layer()
-        lyr.Name = "Cut result"
-        lyr.Color = LAYER_COLORS["Metal"]
-        if breps and len(breps) == len(model.nurbs):
-            lyr.Visible = False  # every piece is there as a NURBS polysurface; the mesh is kept for reference
-        attr = rhino3dm.ObjectAttributes()
-        attr.LayerIndex = f.Layers.Add(lyr)
-        for k, (v, fc) in enumerate(model.cut_mesh):
-            attr.Name = f"cut result {k + 1}"
-            f.Objects.AddMesh(mesh_to_rhino(v, fc), attr)
     names = list(model.layers) if len(model.layers) == len(model.items) else []
     for name in dict.fromkeys(names + [x[0] for x in model.extra]):
         lyr = rhino3dm.Layer()
         lyr.Name = name
         lyr.Color = LAYER_COLORS.get(name, (128, 128, 128, 255))
-        if name == "Cutters" or (model.cut_mesh is not None and name != "Stones"):
-            lyr.Visible = False  # exact surfaces kept for Rhino, hidden by default
+        if name in ("Cutters", "Curves") or (bool(breps) and name in ("Metal_Components", "Metal")):
+            lyr.Visible = False  # exact input surfaces and creation curves kept on hidden layers
         layer_ix[name] = f.Layers.Add(lyr)
     for name, label, v, fc in model.extra:
         from .writer import mesh_to_rhino

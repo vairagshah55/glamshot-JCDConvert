@@ -16,7 +16,7 @@ intersections to about the sampling tolerance.
 """
 from __future__ import annotations
 
-import ctypes
+import collections
 
 import numpy as np
 import rhino3dm
@@ -826,7 +826,8 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
 
     # ---- trims, edges, loops, faces
     c2, c3, srf, verts, edges, trims, loops, faces = [], [], [], [], [], [], [], []
-    face_comp = []  # per face: the component of triangles it came from (for its render mesh)
+    srf_objs = []
+    trim_raw_uv = []
     srf_ix, vert_ix, edge_ix = {}, {}, {}
     edge_path = []
     face_of = {}
@@ -915,6 +916,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
         if sid not in srf_ix:
             srf_ix[sid] = len(srf)
             srf.append(sf.blob())
+            srf_objs.append(sf)
         lps.sort(key=lambda a: -a[0])
         groups = _group_loops(lps)
         if groups is None and _pass < MAXPASS and counts[cmp_] <= 8:
@@ -1056,6 +1058,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                         edges[ei][3].append(ti)
                         trims.append([len(c2), dom2, ei, (va, vb), rev3, onbrep.MATED, iso, li])
                     c2.append(b2)
+                    trim_raw_uv.append(np.array(t["uv"], float))
                     face_of[ti] = fi
                     ti_list.append(ti)
                 loops.append((ti_list, onbrep.OUTER if n_l == 0 else onbrep.INNER, fi))
@@ -1063,7 +1066,6 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
             if not li_list:
                 continue  # a sliver: nothing was written for it
             faces.append((li_list, srf_ix[sid], comp_area[cmp_] < 0))
-            face_comp.append(int(cmp_))
 
     for ei, e in enumerate(edges):
         tis = e[3]
@@ -1075,12 +1077,805 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
             edge_iso = (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO)
             if trims[tis[0]][6] in edge_iso and trims[tis[1]][6] in edge_iso:
                 trims[tis[0]][5] = trims[tis[1]][5] = onbrep.SEAM
+
+    parts, srf_objs, trim_raw_uv, edge_path = _prune_void_shells(
+        c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, stats
+    )
+    if refine:
+        parts = _refine_brep_curves(*parts, srf_objs, trim_raw_uv, edge_path, Xp, stats)
+    c2, c3, srf, verts, edges, trims, loops, faces = parts
     stats.update(faces=len(faces), edges=len(edges), vertices=len(verts), trims=len(trims))
-    # every face gets the triangles of its component as render mesh (a component cut into several faces
-    # shares them: the same triangles twice draw the same picture)
-    stats["render"] = [Xp[PT[comp == c]].reshape(-1, 3) for c in face_comp]
     parts = (c2, c3, srf, [tuple(v) for v in verts], [tuple(e) for e in edges], trims, loops, faces)
     return parts, stats
+
+
+def _prune_void_shells(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, stats):
+    """Drop disconnected internal grazing-void face shells (<= 4 faces) inside a single manifold piece."""
+    nf = len(faces)
+    if nf <= 4:
+        return (c2, c3, srf, verts, edges, trims, loops, faces), srf_objs, trim_raw_uv, edge_path
+    f_of_trim = {ti: fi for fi, (llis, _, _) in enumerate(faces) for li in llis for ti in loops[li][0]}
+    parent = list(range(nf))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for e in edges:
+        if len(e[3]) == 2:
+            a, b = find(f_of_trim[e[3][0]]), find(f_of_trim[e[3][1]])
+            if a != b:
+                parent[b] = a
+    shells = collections.defaultdict(list)
+    for fi in range(nf):
+        shells[find(fi)].append(fi)
+    if len(shells) <= 1:
+        return (c2, c3, srf, verts, edges, trims, loops, faces), srf_objs, trim_raw_uv, edge_path
+
+    main_root = max(shells, key=lambda r: len(shells[r]))
+    keep_f = []
+    dropped_shells = 0
+    for r, flist in shells.items():
+        if r == main_root or len(flist) > 4:
+            keep_f.extend(flist)
+        else:
+            dropped_shells += 1
+    if not dropped_shells:
+        return (c2, c3, srf, verts, edges, trims, loops, faces), srf_objs, trim_raw_uv, edge_path
+    keep_f.sort()
+    stats["void_shells_pruned"] = stats.get("void_shells_pruned", 0) + dropped_shells
+
+    new_srf, new_srf_objs, srf_map = [], [], {}
+    new_verts, vert_map = [], {}
+    new_edges, new_edge_path, edge_map = [], [], {}
+    new_trims, new_raw_uv = [], []
+    new_loops, new_faces = [], []
+    new_c2, new_c3 = [], []
+
+    def get_vert(vi):
+        if vi not in vert_map:
+            vert_map[vi] = len(new_verts)
+            new_verts.append([verts[vi][0], [], verts[vi][2]])
+        return vert_map[vi]
+
+    def get_srf(si):
+        if si not in srf_map:
+            srf_map[si] = len(new_srf)
+            new_srf.append(srf[si])
+            new_srf_objs.append(srf_objs[si])
+        return srf_map[si]
+
+    for fi in keep_f:
+        nfi = len(new_faces)
+        li_list, si, rev = faces[fi]
+        nli_list = []
+        for li in li_list:
+            nli = len(new_loops)
+            ti_list, ltyp, _ = loops[li]
+            nti_list = []
+            for ti in ti_list:
+                nti = len(new_trims)
+                ci, dom2, ei, (va, vb), rev3, ttyp, iso, _ = trims[ti]
+                nva, nvb = get_vert(va), get_vert(vb)
+                if ei < 0:
+                    nei = -1
+                else:
+                    if ei not in edge_map:
+                        nei = len(new_edges)
+                        edge_map[ei] = nei
+                        c3i, dom3, (eva, evb), _, tol_old = edges[ei]
+                        neva, nevb = get_vert(eva), get_vert(evb)
+                        new_edges.append([len(new_c3), dom3, (neva, nevb), [], tol_old])
+                        new_c3.append(c3[c3i])
+                        new_edge_path.append(edge_path[ei])
+                        new_verts[neva][1].append(nei)
+                        new_verts[nevb][1].append(nei)
+                    nei = edge_map[ei]
+                    new_edges[nei][3].append(nti)
+                new_trims.append([len(new_c2), dom2, nei, (nva, nvb), rev3, ttyp, iso, nli])
+                new_c2.append(c2[ci])
+                new_raw_uv.append(trim_raw_uv[ti])
+                nti_list.append(nti)
+            new_loops.append((nti_list, ltyp, nfi))
+            nli_list.append(nli)
+        new_faces.append((nli_list, get_srf(si), rev))
+    return (new_c2, new_c3, new_srf, new_verts, new_edges, new_trims, new_loops, new_faces), new_srf_objs, new_raw_uv, new_edge_path
+
+
+def _crease_knots(sf, axis):
+    ck = getattr(sf, "_cks", None)
+    if ck is None:
+        res = []
+        for k, d, n in ((sf.ku, sf.p, sf.nu), (sf.kv, sf.q, sf.nv)):
+            inner = k[d + 1:n]
+            if len(inner):
+                u, cnt = np.unique(np.round(inner, 11), return_counts=True)
+                res.append([float(v) for v, c in zip(u, cnt) if c >= d])
+            else:
+                res.append([])
+        sf._cks = ck = res
+    return ck[axis]
+
+
+def _subpatch_bounds(sf, ua, ub, iso=0):
+    lo, hi = np.zeros(2), np.zeros(2)
+    for ax in (0, 1):
+        arr = [sf.lo[ax]] + _crease_knots(sf, ax) + [sf.hi[ax]]
+        mid = 0.5 * (ua[ax] + ub[ax])
+        ix = 0
+        for j in range(len(arr) - 1):
+            if arr[j] <= mid <= arr[j + 1]:
+                ix = j
+                break
+        lo[ax] = min(arr[ix], ua[ax], ub[ax])
+        hi[ax] = max(arr[ix + 1], ua[ax], ub[ax])
+    if iso == onbrep.W_ISO:
+        lo[0] = hi[0] = sf.lo[0]
+    elif iso == onbrep.E_ISO:
+        lo[0] = hi[0] = sf.hi[0]
+    elif iso == onbrep.S_ISO:
+        lo[1] = hi[1] = sf.lo[1]
+    elif iso == onbrep.N_ISO:
+        lo[1] = hi[1] = sf.hi[1]
+    elif iso == onbrep.X_ISO and abs(ua[0] - ub[0]) < 1e-12:
+        lo[0] = hi[0] = ua[0]
+    elif iso == onbrep.Y_ISO and abs(ua[1] - ub[1]) < 1e-12:
+        lo[1] = hi[1] = ua[1]
+    return lo, hi
+
+
+def _eval_grouped(sfs_list, s_idx, uv, deriv=False):
+    m = len(s_idx)
+    X = np.zeros((m, 3))
+    if not deriv:
+        for s in np.unique(s_idx):
+            mask = s_idx == s
+            X[mask] = sfs_list[int(s)].eval(uv[mask, 0], uv[mask, 1], False)
+        return X
+    Xu, Xv = np.zeros((m, 3)), np.zeros((m, 3))
+    for s in np.unique(s_idx):
+        mask = s_idx == s
+        X[mask], Xu[mask], Xv[mask] = sfs_list[int(s)].eval(uv[mask, 0], uv[mask, 1], True)
+    return X, Xu, Xv
+
+
+def _project_grouped(sfs_list, s_idx, X_tgt, uv_seed, lo, hi, rounds=12):
+    uv = np.clip(uv_seed.copy(), lo, hi)
+    lim = 0.25 * (hi - lo)
+    best_uv = uv.copy()
+    best_d = np.linalg.norm(_eval_grouped(sfs_list, s_idx, uv) - X_tgt, axis=1)
+    rows = np.arange(len(s_idx))
+    for _ in range(rounds):
+        act = best_d[rows] > 1e-11
+        if not act.any():
+            break
+        rows = rows[act]
+        ur = uv[rows]
+        S0, Su, Sv = _eval_grouped(sfs_list, s_idx[rows], ur, True)
+        r = S0 - X_tgt[rows]
+        d = np.linalg.norm(r, axis=1)
+        imp = d < best_d[rows]
+        br = rows[imp]
+        best_uv[br] = ur[imp]
+        best_d[br] = d[imp]
+        locked = (hi[rows] - lo[rows]) < 1e-14
+        Su = np.where(locked[:, 0:1], 0.0, Su)
+        Sv = np.where(locked[:, 1:2], 0.0, Sv)
+        a, b, c = (Su * Su).sum(1), (Su * Sv).sum(1), (Sv * Sv).sum(1)
+        g0, g1 = (Su * r).sum(1), (Sv * r).sum(1)
+        lam = 1e-9 * (a + c) + 1e-26
+        det = (a + lam) * (c + lam) - b * b
+        step = np.stack([-((c + lam) * g0 - b * g1) / det, -((a + lam) * g1 - b * g0) / det], 1)
+        uv[rows] = np.clip(ur + np.clip(step, -lim[rows], lim[rows]), lo[rows], hi[rows])
+    if len(rows):
+        d = np.linalg.norm(_eval_grouped(sfs_list, s_idx[rows], uv[rows]) - X_tgt[rows], axis=1)
+        imp = d < best_d[rows]
+        br = rows[imp]
+        best_uv[br] = uv[rows][imp]
+    return best_uv
+
+
+def _solve_ssi_grouped(sfs_list, s0_idx, s1_idx, uv0_init, uv1_init, X_chord, tau, max_drift, lo0, hi0, lo1, hi1):
+    P0_lin = _eval_grouped(sfs_list, s0_idx, uv0_init)
+    P1_lin = _eval_grouped(sfs_list, s1_idx, uv1_init)
+    d0 = np.linalg.norm(P0_lin - X_chord, axis=1)
+    d1 = np.linalg.norm(P1_lin - X_chord, axis=1)
+    X_guide = np.where(
+        (d0 < d1)[:, None],
+        np.where((d0 < 0.3 * d1)[:, None], P0_lin, X_chord),
+        np.where((d1 < 0.3 * d0)[:, None], P1_lin, X_chord),
+    )
+    uv0 = _project_grouped(sfs_list, s0_idx, X_guide, uv0_init, lo0, hi0, rounds=12)
+    uv1 = _project_grouped(sfs_list, s1_idx, X_guide, uv1_init, lo1, hi1, rounds=12)
+
+    lim0 = 0.25 * (hi0 - lo0)
+    lim1 = 0.25 * (hi1 - lo1)
+    P0 = _eval_grouped(sfs_list, s0_idx, uv0)
+    P1 = _eval_grouped(sfs_list, s1_idx, uv1)
+    best_uv0, best_uv1 = uv0.copy(), uv1.copy()
+    best_gap = np.linalg.norm(P0 - P1, axis=1)
+
+    lk0 = (hi0 - lo0) < 1e-14
+    lk1 = (hi1 - lo1) < 1e-14
+    rows = np.arange(len(s0_idx))
+    for _ in range(12):
+        act = best_gap[rows] > 1e-9
+        if not act.any():
+            break
+        rows = rows[act]
+        u0r, u1r = uv0[rows], uv1[rows]
+        P0, S0u, S0v = _eval_grouped(sfs_list, s0_idx[rows], u0r, True)
+        P1, S1u, S1v = _eval_grouped(sfs_list, s1_idx[rows], u1r, True)
+        S0u = np.where(lk0[rows, 0:1], 0.0, S0u)
+        S0v = np.where(lk0[rows, 1:2], 0.0, S0v)
+        S1u = np.where(lk1[rows, 0:1], 0.0, S1u)
+        S1v = np.where(lk1[rows, 1:2], 0.0, S1v)
+        tr = tau[rows]
+        Xc = X_chord[rows]
+        res = np.concatenate([P0 - P1, ((0.5 * (P0 + P1) - Xc) * tr).sum(1, keepdims=True)], axis=1)
+        J = np.zeros((len(rows), 4, 4))
+        J[:, :3, 0] = S0u
+        J[:, :3, 1] = S0v
+        J[:, :3, 2] = -S1u
+        J[:, :3, 3] = -S1v
+        J[:, 3, 0] = 0.5 * (S0u * tr).sum(1)
+        J[:, 3, 1] = 0.5 * (S0v * tr).sum(1)
+        J[:, 3, 2] = 0.5 * (S1u * tr).sum(1)
+        J[:, 3, 3] = 0.5 * (S1v * tr).sum(1)
+        cn = np.linalg.norm(J, axis=1) + 1e-15
+        Jn = J / cn[:, None, :]
+        JTJ = np.einsum("nji,njk->nik", Jn, Jn)
+        JTJ[:, np.arange(4), np.arange(4)] += 1e-6
+        step = np.linalg.solve(JTJ, (-np.einsum("nji,nj->ni", Jn, res))[..., None])[..., 0] / cn
+        nu0 = np.clip(u0r + np.clip(step[:, :2], -lim0[rows], lim0[rows]), lo0[rows], hi0[rows])
+        nu1 = np.clip(u1r + np.clip(step[:, 2:], -lim1[rows], lim1[rows]), lo1[rows], hi1[rows])
+        Q0 = _eval_grouped(sfs_list, s0_idx[rows], nu0)
+        Q1 = _eval_grouped(sfs_list, s1_idx[rows], nu1)
+        g = np.linalg.norm(Q0 - Q1, axis=1)
+        valid = np.linalg.norm(0.5 * (Q0 + Q1) - Xc, axis=1) <= max_drift[rows]
+        uv0[rows[valid]] = nu0[valid]
+        uv1[rows[valid]] = nu1[valid]
+        imp = valid & (g < best_gap[rows])
+        br = rows[imp]
+        best_uv0[br] = nu0[imp]
+        best_uv1[br] = nu1[imp]
+        best_gap[br] = g[imp]
+
+    uv0, uv1 = best_uv0, best_uv1
+    graz = np.flatnonzero(best_gap > 1e-6)
+    if len(graz):
+        u0g, u1g = uv0[graz], uv1[graz]
+        s0g, s1g = s0_idx[graz], s1_idx[graz]
+        l0g, h0g, l1g, h1g = lo0[graz], hi0[graz], lo1[graz], hi1[graz]
+        for _ in range(4):
+            M = 0.5 * (_eval_grouped(sfs_list, s0g, u0g) + _eval_grouped(sfs_list, s1g, u1g))
+            u0g = _project_grouped(sfs_list, s0g, M, u0g, l0g, h0g, rounds=6)
+            u1g = _project_grouped(sfs_list, s1g, M, u1g, l1g, h1g, rounds=6)
+        Q0, Q1 = _eval_grouped(sfs_list, s0g, u0g), _eval_grouped(sfs_list, s1g, u1g)
+        ok = (np.linalg.norm(Q0 - Q1, axis=1) <= best_gap[graz] + 1e-7) & (
+            np.linalg.norm(0.5 * (Q0 + Q1) - X_chord[graz], axis=1) <= max_drift[graz]
+        )
+        uv0[graz[ok]] = u0g[ok]
+        uv1[graz[ok]] = u1g[ok]
+
+    P0 = _eval_grouped(sfs_list, s0_idx, uv0)
+    P1 = _eval_grouped(sfs_list, s1_idx, uv1)
+    return uv0, uv1, 0.5 * (P0 + P1), np.linalg.norm(P0 - P1, axis=1)
+
+
+def _solve_locked_crease_single(sf_free, sf_creased, axis_c, val_c, uv_free_init, uv_c_init):
+    uf = np.array(uv_free_init, float).reshape(1, 2)
+    uc = np.array(uv_c_init, float).reshape(1, 2)
+    uc[0, axis_c] = val_c
+    other = 1 - axis_c
+    lim_f = 0.3 * sf_free.range
+    lim_c = 0.3 * float(sf_creased.range[other])
+    best_uf, best_uc = uf.copy(), uc.copy()
+    best_g = float(np.linalg.norm(sf_free.eval(uf[:, 0], uf[:, 1]) - sf_creased.eval(uc[:, 0], uc[:, 1])))
+    for _ in range(16):
+        if best_g < 1e-11:
+            break
+        Pf, Sfu, Sfv = sf_free.eval(uf[:, 0], uf[:, 1], True)
+        Pc, Scu, Scv = sf_creased.eval(uc[:, 0], uc[:, 1], True)
+        Sco = Scu if other == 0 else Scv
+        r = (Pf - Pc)[0]
+        J = np.column_stack([Sfu[0], Sfv[0], -Sco[0]])
+        cn = np.linalg.norm(J, axis=0) + 1e-15
+        Jn = J / cn[None, :]
+        step = np.linalg.solve(Jn.T @ Jn + 1e-7 * np.eye(3), -(Jn.T @ r)) / cn
+        nuf = np.clip(uf + np.clip(step[:2], -lim_f, lim_f), sf_free.lo, sf_free.hi)
+        nuc = uc.copy()
+        nuc[0, other] = np.clip(uc[0, other] + np.clip(step[2], -lim_c, lim_c), sf_creased.lo[other], sf_creased.hi[other])
+        g = float(np.linalg.norm(sf_free.eval(nuf[:, 0], nuf[:, 1]) - sf_creased.eval(nuc[:, 0], nuc[:, 1])))
+        uf, uc = nuf, nuc
+        if g < best_g:
+            best_uf, best_uc, best_g = nuf.copy(), nuc.copy(), g
+    return best_uf[0], best_uc[0]
+
+
+def _make_poly_curve(pts, dim):
+    pts = np.asarray(pts, float)
+    n = len(pts)
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    t = np.concatenate([[0.0], np.cumsum(np.maximum(seg, 1e-12))])
+    U = np.concatenate([[0.0], t, [t[-1]]])
+    nc = rhino3dm.NurbsCurve(dim, False, 2, n)
+    for i in range(n):
+        x = pts[i]
+        nc.Points[i] = rhino3dm.Point4d(float(x[0]), float(x[1]), float(x[2]) if dim == 3 else 0.0, 1.0)
+    for i in range(n):
+        nc.Knots[i] = float(t[i])
+    return onbrep.blob(nc), (0.0, float(t[-1])), 1, pts, U
+
+
+def _eval_curve_fast(deg, ctrl, U, ts):
+    if deg == 1:
+        u_nodes = U[1:len(ctrl) + 1]
+        return np.column_stack([np.interp(ts, u_nodes, ctrl[:, d]) for d in range(ctrl.shape[1])])
+    sp, N, _ = _local_basis(len(ctrl), deg, U, ts, False)
+    j = sp[:, None] - deg + np.arange(deg + 1)
+    return np.einsum("ma,mad->md", N, ctrl[j])
+
+
+def _pt_to_poly_dist(A, B):
+    if len(B) <= 1:
+        return float(np.linalg.norm(A - B[0], axis=1).max()) if len(B) else 0.0
+    P = B[:-1]
+    V = B[1:] - P
+    vv = (V * V).sum(1) + 1e-30
+    mx = 0.0
+    for i in range(0, len(A), 128):
+        a = A[i:i + 128]
+        w = a[:, None, :] - P[None, :, :]
+        t = np.clip((w * V[None, :, :]).sum(-1) / vv[None, :], 0.0, 1.0)
+        proj = P[None, :, :] + t[:, :, None] * V[None, :, :]
+        d = np.sqrt(((a[:, None, :] - proj) ** 2).sum(-1)).min(1)
+        mx = max(mx, float(d.max()))
+    return mx
+
+
+def _fit_nurbs_curve(pts, dim, tol_s=3e-5, tol_m=2.5e-4, sf=None, X_ref=None, iso=0):
+    """Fit a clamped degree-3 NURBS curve (multiplicity-3 C0 knots at sharp corners, pinned endpoints)."""
+    pts = np.asarray(pts, float)
+    if iso in (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO) or len(pts) <= 2:
+        return _make_poly_curve(pts[[0, -1]] if len(pts) >= 2 else pts, dim)
+    if sf is not None:
+        keep2 = np.ones(len(pts), bool)
+        keep2[1:-1] = np.abs(np.diff(pts, axis=0))[:-1].max(axis=1) > 1e-13 * sf.range.max()
+        pts = pts[keep2]
+        if X_ref is not None:
+            X_ref = X_ref[keep2]
+    if len(pts) <= 2:
+        return _make_poly_curve(pts[[0, -1]] if len(pts) == 2 else np.vstack([pts, pts]), dim)
+
+    ref_arr = pts if X_ref is None else X_ref
+    total = float(np.linalg.norm(np.diff(ref_arr, axis=0), axis=1).sum())
+    if total <= 1e-11:
+        return _make_poly_curve(pts[[0, -1]], dim)
+    keep = [0]
+    for i in range(1, len(pts) - 1):
+        if np.linalg.norm(ref_arr[i] - ref_arr[keep[-1]]) > 1e-6 * total:
+            keep.append(i)
+    if len(keep) > 1 and np.linalg.norm(ref_arr[-1] - ref_arr[keep[-1]]) <= 1e-6 * total:
+        keep.pop()
+    keep.append(len(pts) - 1)
+    P = pts[keep]
+    Xr = X_ref[keep] if X_ref is not None else None
+    if len(P) <= 3:
+        return _make_poly_curve(P, dim)
+
+    seg_v = np.diff(P, axis=0)
+    if sf is not None:
+        seg_v = seg_v / np.maximum(sf.range, 1e-12)
+    seg_l = np.linalg.norm(seg_v, axis=1, keepdims=True)
+    tang = seg_v / np.maximum(seg_l, 1e-30)
+    dots = (tang[:-1] * tang[1:]).sum(1)
+    corners = [0] + (np.flatnonzero(dots < 0.97) + 1).tolist() + [len(P) - 1]
+
+    span_ctrls, span_knots = [], []
+    t_offset = 0.0
+    for ca, cb in zip(corners[:-1], corners[1:]):
+        Ps = P[ca:cb + 1]
+        Xs = Xr[ca:cb + 1] if Xr is not None else None
+        M = len(Ps) - 1
+        ds = np.linalg.norm(np.diff(Ps / np.maximum(sf.range, 1e-12) if sf is not None else Ps, axis=0), axis=1)
+        L_span = max(float(ds.sum()), 1e-9)
+        ts = np.concatenate([[0.0], np.cumsum(np.maximum(ds, 1e-12 * L_span))])
+        T1 = float(ts[-1])
+
+        if M == 1:
+            ctrl = np.vstack([Ps[0] * (1 - f) + Ps[1] * f for f in (0.0, 1 / 3, 2 / 3, 1.0)])
+            ik = np.empty(0)
+        elif M == 2:
+            ctrl = np.vstack([Ps[0], (2 * Ps[1] + Ps[0]) / 3, (2 * Ps[1] + Ps[2]) / 3, Ps[2]])
+            u_m = ts[1] / T1
+            b0, b1, b2, b3 = (1 - u_m) ** 3, 3 * u_m * (1 - u_m) ** 2, 3 * u_m ** 2 * (1 - u_m), u_m ** 3
+            rem = Ps[1] - (b0 * ctrl[0] + b1 * ctrl[1] + b2 * ctrl[2] + b3 * ctrl[3])
+            den = b1 ** 2 + b2 ** 2 + 1e-30
+            ctrl[1] += rem * (b1 / den)
+            ctrl[2] += rem * (b2 / den)
+            if sf is not None:
+                ctrl[1:3] = np.clip(ctrl[1:3], sf.lo, sf.hi)
+            ik = np.empty(0)
+            U = np.array([0.0] * 4 + [T1] * 4)
+            fit_m = _eval_curve_fast(3, ctrl, U, 0.5 * (ts[:-1] + ts[1:]))
+            Xm = sf.eval(0.5 * (Ps[:-1, 0] + Ps[1:, 0]), 0.5 * (Ps[:-1, 1] + Ps[1:, 1])) if sf is not None else 0.5 * (Ps[:-1] + Ps[1:])
+            em = float(np.linalg.norm((sf.eval(fit_m[:, 0], fit_m[:, 1]) if sf is not None else fit_m) - Xm, axis=1).max())
+            if em > tol_m:
+                return _make_poly_curve(P, dim)
+        else:
+            n_max = max(4, min(M, int(0.75 * M) + 2))
+            n = max(4, min(n_max, M // 5 + 4))
+            ts_m = 0.5 * (ts[:-1] + ts[1:])
+            Xm = sf.eval(0.5 * (Ps[:-1, 0] + Ps[1:, 0]), 0.5 * (Ps[:-1, 1] + Ps[1:, 1])) if sf is not None else 0.5 * (Ps[:-1] + Ps[1:])
+            fitted = False
+            while n <= n_max:
+                ik = np.empty(0) if n == 4 else np.interp(np.linspace(0, M, n - 2)[1:-1], np.arange(M + 1), ts)
+                U = np.concatenate([[0.0] * 4, ik, [T1] * 4])
+                sp_s, N_s, _ = _local_basis(n, 3, U, ts, False)
+                B = np.zeros((M + 1, n))
+                B[np.arange(M + 1)[:, None], sp_s[:, None] - 3 + np.arange(4)] = N_s
+                rhs = Ps[1:-1] - B[1:-1, 0:1] * Ps[0:1] - B[1:-1, -1:] * Ps[-1:]
+                Bi = B[1:-1, 1:-1]
+                ctrl_i, _, _, _ = np.linalg.lstsq(Bi, rhs, rcond=1e-10)
+                ctrl = np.vstack([Ps[0:1], ctrl_i, Ps[-1:]])
+                if sf is not None:
+                    ctrl[1:-1] = np.clip(ctrl[1:-1], sf.lo, sf.hi)
+                if iso == onbrep.X_ISO:
+                    ctrl[:, 0] = Ps[0, 0]
+                elif iso == onbrep.Y_ISO:
+                    ctrl[:, 1] = Ps[0, 1]
+                fit_s = B @ ctrl
+                fit_m = _eval_curve_fast(3, ctrl, U, ts_m)
+                if sf is not None and Xs is not None:
+                    err_s = float(np.linalg.norm(sf.eval(fit_s[:, 0], fit_s[:, 1]) - Xs, axis=1).max())
+                    err_m = float(np.linalg.norm(sf.eval(fit_m[:, 0], fit_m[:, 1]) - Xm, axis=1).max())
+                else:
+                    err_s = float(np.linalg.norm(fit_s - Ps, axis=1).max())
+                    err_m = float(np.linalg.norm(fit_m - Xm, axis=1).max())
+                if err_s <= tol_s and err_m <= tol_m:
+                    fitted = True
+                    break
+                if n == n_max:
+                    break
+                n = min(n_max, max(n + 2, int(n * 1.6)))
+            if not fitted:
+                return _make_poly_curve(P, dim)
+
+        if not span_ctrls:
+            span_ctrls.append(ctrl)
+            span_knots.extend([0.0] * 4)
+        else:
+            span_ctrls.append(ctrl[1:])
+            span_knots.extend([t_offset] * 3)
+        span_knots.extend((ik + t_offset).tolist())
+        t_offset += T1
+
+    span_knots.extend([t_offset] * 4)
+    all_ctrl = np.vstack(span_ctrls)
+    if iso == onbrep.X_ISO:
+        all_ctrl[:, 0] = P[0, 0]
+    elif iso == onbrep.Y_ISO:
+        all_ctrl[:, 1] = P[0, 1]
+    U_all = np.array(span_knots, float)
+    nc = rhino3dm.NurbsCurve(dim, False, 4, len(all_ctrl))
+    for i, x in enumerate(all_ctrl):
+        nc.Points[i] = rhino3dm.Point4d(float(x[0]), float(x[1]), float(x[2]) if dim == 3 else 0.0, 1.0)
+    for i, kv in enumerate(U_all[1:-1]):
+        nc.Knots[i] = float(kv)
+    if nc.IsValid:
+        return onbrep.blob(nc), (0.0, float(t_offset)), 3, all_ctrl, U_all
+    return _make_poly_curve(P, dim)
+
+
+def _sample_surface_curve_3d(sf, deg, ctrl, U, n_out):
+    """Evaluate a 2D trim curve on `sf` at `n_out` points uniformly spaced in 3D arc length."""
+    n_dense = max(n_out * 3, len(ctrl) * 4, 64)
+    ts = np.linspace(U[deg], U[len(ctrl)], n_dense)
+    uv = _eval_curve_fast(deg, ctrl, U, ts)
+    X = sf.eval(uv[:, 0], uv[:, 1])
+    seg = np.linalg.norm(np.diff(X, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    if s[-1] <= 1e-12:
+        return X[[0, -1]]
+    s_tgt = np.linspace(0.0, s[-1], n_out)
+    t_tgt = np.interp(s_tgt, s, ts)
+    uv_u = _eval_curve_fast(deg, ctrl, U, t_tgt)
+    return sf.eval(uv_u[:, 0], uv_u[:, 1])
+
+
+def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, Xp, stats):
+    """Solve true surface-surface intersections along all edges, fit degree-3 NURBS curves, and set per-edge tolerances."""
+    TOL_MIN = 1e-6
+    f_of_trim = {ti: fi for fi, (llis, _, _) in enumerate(faces) for li in llis for ti in loops[li][0]}
+    vert_max_tol = [TOL_MIN] * len(verts)
+
+    # 1. Exact smooth degree-3 3D curves for SEAM edges
+    edge_chains = {}
+    orig_chains = {}
+    for ei, e in enumerate(edges):
+        t0, t1 = e[3]
+        ttyp = trims[t0][5]
+        s0 = faces[f_of_trim[t0]][1]
+        sf0 = srf_objs[s0]
+        va, vb = e[2]
+        Xa, Xb = np.array(verts[va][0], float), np.array(verts[vb][0], float)
+        if ttyp == onbrep.SEAM:
+            u0 = trim_raw_uv[t0]
+            ua, ub = u0[0], u0[-1]
+            al = np.linspace(0.0, 1.0, 65)[:, None]
+            uvs = (1.0 - al) * ua + al * ub
+            Xs = sf0.eval(uvs[:, 0], uvs[:, 1])
+            if np.linalg.norm(Xs[-1] - Xa) + np.linalg.norm(Xs[0] - Xb) < np.linalg.norm(Xs[0] - Xa) + np.linalg.norm(Xs[-1] - Xb):
+                Xs = Xs[::-1]
+            end_gap = max(float(np.linalg.norm(Xs[0] - Xa)), float(np.linalg.norm(Xs[-1] - Xb)))
+            Xs[0], Xs[-1] = Xa, Xb
+            b3, dom3, deg3, ctrl3, U3 = _fit_nurbs_curve(Xs, 3, tol_s=1e-5, tol_m=5e-5)
+            # Ensure c3 orientation still matches trims[t0][4] (rev3): if rev3 is False, c3 runs in same direction as t0
+            c3_start = sf0.eval(u0[0:1, 0], u0[0:1, 1])[0]
+            want_start = sf0.eval(u0[-1:, 0], u0[-1:, 1])[0] if trims[t0][4] else c3_start
+            if np.linalg.norm(Xs[-1] - want_start) + 1e-9 < np.linalg.norm(Xs[0] - want_start):
+                Xs = Xs[::-1]
+                b3, dom3, deg3, ctrl3, U3 = _fit_nurbs_curve(Xs, 3, tol_s=1e-5, tol_m=5e-5)
+            c3[e[0]] = b3
+            e[1] = dom3
+            C3_e = _eval_curve_fast(deg3, ctrl3, U3, np.linspace(U3[deg3], U3[len(ctrl3)], 129))
+            tol_e = max(_pt_to_poly_dist(Xs, C3_e), end_gap, TOL_MIN)
+            e[4] = tol_e
+            vert_max_tol[va] = max(vert_max_tol[va], end_gap, TOL_MIN)
+            vert_max_tol[vb] = max(vert_max_tol[vb], end_gap, TOL_MIN)
+            continue
+        if ttyp != onbrep.MATED:
+            continue
+
+        s1 = faces[f_of_trim[t1]][1]
+        sf1 = srf_objs[s1]
+        iso0, iso1 = trims[t0][6], trims[t1][6]
+        u0 = trim_raw_uv[t0].copy()
+        u1 = trim_raw_uv[t1].copy()
+        if trims[t0][4]:
+            u0 = u0[::-1]
+        if trims[t1][4]:
+            u1 = u1[::-1]
+        ch = Xp[list(edge_path[ei])].copy()
+        # Verify orientation matches ch endpoints even on closed/symmetric paths
+        if len(ch) >= 2 and np.linalg.norm(ch[0] - ch[-1]) > 1e-9:
+            p0s, p0e = sf0.eval(u0[[0, -1], 0], u0[[0, -1], 1])
+            if np.linalg.norm(p0e - ch[0]) + 1e-9 < np.linalg.norm(p0s - ch[0]):
+                u0 = u0[::-1]
+            p1s, p1e = sf1.eval(u1[[0, -1], 0], u1[[0, -1], 1])
+            if np.linalg.norm(p1e - ch[0]) + 1e-9 < np.linalg.norm(p1s - ch[0]):
+                u1 = u1[::-1]
+        orig_chains[ei] = (u0.copy(), u1.copy(), ch.copy())
+
+        # Insert exact C0 crease-knot crossings on non-boundary trims
+        for which, sf, iso_w in ((0, sf0, iso0), (1, sf1, iso1)):
+            if iso_w in (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO):
+                continue
+            for ax in (0, 1):
+                for ck in _crease_knots(sf, ax):
+                    u_arr = u0 if which == 0 else u1
+                    cross = np.flatnonzero((u_arr[:-1, ax] - ck) * (u_arr[1:, ax] - ck) < -1e-18)
+                    if not len(cross):
+                        continue
+                    nu0, nu1, nch = [u0[0]], [u1[0]], [ch[0]]
+                    cross_set = set(cross.tolist())
+                    for k in range(len(ch) - 1):
+                        if k in cross_set:
+                            va_u, vb_u = u_arr[k, ax], u_arr[k + 1, ax]
+                            al = (ck - va_u) / (vb_u - va_u)
+                            sd0 = (1 - al) * u0[k] + al * u0[k + 1]
+                            sd1 = (1 - al) * u1[k] + al * u1[k + 1]
+                            if which == 0:
+                                u1s, u0s = _solve_locked_crease_single(sf1, sf0, ax, ck, sd1, sd0)
+                            else:
+                                u0s, u1s = _solve_locked_crease_single(sf0, sf1, ax, ck, sd0, sd1)
+                            p0s = sf0.eval(u0s[None, 0], u0s[None, 1])[0]
+                            p1s = sf1.eval(u1s[None, 0], u1s[None, 1])[0]
+                            nu0.append(u0s)
+                            nu1.append(u1s)
+                            nch.append(0.5 * (p0s + p1s))
+                        nu0.append(u0[k + 1])
+                        nu1.append(u1[k + 1])
+                        nch.append(ch[k + 1])
+                    u0, u1, ch = np.array(nu0), np.array(nu1), np.array(nch)
+        edge_chains[ei] = [u0, u1, ch, s0, s1, iso0, iso1]
+
+    # 2. Vectorized interior-node SSI + projection averaging across all mated edges
+    v_s0, v_s1, v_u0, v_u1, v_Xc, v_tau, v_md, v_lo0, v_hi0, v_lo1, v_hi1, v_ref = ([] for _ in range(12))
+    for ei, (u0, u1, ch, s0, s1, iso0, iso1) in edge_chains.items():
+        if len(ch) <= 2:
+            continue
+        sf0, sf1 = srf_objs[s0], srf_objs[s1]
+        on_c = np.zeros(len(ch), bool)
+        for ax in (0, 1):
+            for ck in _crease_knots(sf0, ax):
+                on_c |= np.abs(u0[:, ax] - ck) < 1e-9
+            for ck in _crease_knots(sf1, ax):
+                on_c |= np.abs(u1[:, ax] - ck) < 1e-9
+        for i in range(1, len(ch) - 1):
+            if on_c[i]:
+                continue
+            tv = ch[i + 1] - ch[i - 1]
+            tn = float(np.linalg.norm(tv))
+            if tn <= 1e-12:
+                continue
+            l0, h0 = _subpatch_bounds(sf0, u0[i], u0[i], iso0)
+            l1, h1 = _subpatch_bounds(sf1, u1[i], u1[i], iso1)
+            md = 0.45 * min(float(np.linalg.norm(ch[i] - ch[i - 1])), float(np.linalg.norm(ch[i + 1] - ch[i]))) + 1e-3
+            v_s0.append(s0)
+            v_s1.append(s1)
+            v_u0.append(u0[i])
+            v_u1.append(u1[i])
+            v_Xc.append(ch[i])
+            v_tau.append(tv / tn)
+            v_md.append(md)
+            v_lo0.append(l0)
+            v_hi0.append(h0)
+            v_lo1.append(l1)
+            v_hi1.append(h1)
+            v_ref.append((ei, i))
+    if v_s0:
+        ru0, ru1, rM, _ = _solve_ssi_grouped(
+            srf_objs, np.array(v_s0), np.array(v_s1), np.array(v_u0), np.array(v_u1),
+            np.array(v_Xc), np.array(v_tau), np.array(v_md),
+            np.array(v_lo0), np.array(v_hi0), np.array(v_lo1), np.array(v_hi1),
+        )
+        for k, (ei, i) in enumerate(v_ref):
+            edge_chains[ei][0][i] = ru0[k]
+            edge_chains[ei][1][i] = ru1[k]
+            edge_chains[ei][2][i] = rM[k]
+
+    # 3. Six rounds of vectorized adaptive midpoint bisection + coupled SSI
+    for _ in range(6):
+        if not edge_chains:
+            break
+        b_s0, b_s1, b_m0, b_m1, b_Xc, b_L, b_meta = [], [], [], [], [], [], []
+        for ei, (u0, u1, ch, s0, s1, _, _) in edge_chains.items():
+            m0 = 0.5 * (u0[:-1] + u0[1:])
+            m1 = 0.5 * (u1[:-1] + u1[1:])
+            Xc = 0.5 * (ch[:-1] + ch[1:])
+            L = np.linalg.norm(ch[1:] - ch[:-1], axis=1)
+            b_s0.append(np.full(len(m0), s0, int))
+            b_s1.append(np.full(len(m0), s1, int))
+            b_m0.append(m0)
+            b_m1.append(m1)
+            b_Xc.append(Xc)
+            b_L.append(L)
+            b_meta.extend((ei, k) for k in range(len(m0)))
+        if not b_s0:
+            break
+        S0_arr, S1_arr = np.concatenate(b_s0), np.concatenate(b_s1)
+        M0_arr, M1_arr, XC_arr, L_arr = np.vstack(b_m0), np.vstack(b_m1), np.vstack(b_Xc), np.concatenate(b_L)
+        P0m = _eval_grouped(srf_objs, S0_arr, M0_arr)
+        P1m = _eval_grouped(srf_objs, S1_arr, M1_arr)
+        need = np.flatnonzero(
+            ((np.linalg.norm(P0m - P1m, axis=1) > 1e-4) | (np.linalg.norm(0.5 * (P0m + P1m) - XC_arr, axis=1) > 1e-4))
+            & (L_arr > 4e-5)
+        )
+        if not len(need):
+            break
+        q_s0, q_s1, q_u0, q_u1, q_Xc = S0_arr[need], S1_arr[need], M0_arr[need], M1_arr[need], XC_arr[need]
+        q_tau, q_md, q_lo0, q_hi0, q_lo1, q_hi1 = [], [], [], [], [], []
+        for idx in need:
+            ei, k = b_meta[idx]
+            u0, u1, ch, s0, s1, iso0, iso1 = edge_chains[ei]
+            tv = ch[k + 1] - ch[k]
+            tn = float(np.linalg.norm(tv))
+            q_tau.append(tv / tn if tn > 1e-12 else np.array([1.0, 0.0, 0.0]))
+            q_md.append(max(1.5 * float(L_arr[idx]), 0.2))
+            l0, h0 = _subpatch_bounds(srf_objs[s0], u0[k], u0[k + 1], iso0)
+            l1, h1 = _subpatch_bounds(srf_objs[s1], u1[k], u1[k + 1], iso1)
+            q_lo0.append(l0)
+            q_hi0.append(h0)
+            q_lo1.append(l1)
+            q_hi1.append(h1)
+        su0, su1, sM, _ = _solve_ssi_grouped(
+            srf_objs, q_s0, q_s1, q_u0, q_u1, q_Xc, np.array(q_tau), np.array(q_md),
+            np.array(q_lo0), np.array(q_hi0), np.array(q_lo1), np.array(q_hi1),
+        )
+        by_ei = collections.defaultdict(dict)
+        for j, idx in enumerate(need):
+            ei, k = b_meta[idx]
+            by_ei[ei][k] = (su0[j], su1[j], sM[j])
+        for ei, ins in by_ei.items():
+            u0, u1, ch, s0, s1, iso0, iso1 = edge_chains[ei]
+            nu0, nu1, nch = [u0[0]], [u1[0]], [ch[0]]
+            for k in range(len(ch) - 1):
+                if k in ins:
+                    a0, a1, aM = ins[k]
+                    nu0.append(a0)
+                    nu1.append(a1)
+                    nch.append(aM)
+                nu0.append(u0[k + 1])
+                nu1.append(u1[k + 1])
+                nch.append(ch[k + 1])
+            edge_chains[ei] = [np.array(nu0), np.array(nu1), np.array(nch), s0, s1, iso0, iso1]
+
+    # 4. Fit piecewise degree-3 NURBS curves & compute honest per-edge/per-vertex tolerances
+    edge_mismatches = []
+    for ei, (U0, U1, XM, s0, s1, iso0, iso1) in edge_chains.items():
+        e = edges[ei]
+        t0, t1 = e[3]
+        va, vb = e[2]
+        Xa, Xb = np.array(verts[va][0], float), np.array(verts[vb][0], float)
+        if np.linalg.norm(XM[-1] - Xa) + np.linalg.norm(XM[0] - Xb) < np.linalg.norm(XM[0] - Xa) + np.linalg.norm(XM[-1] - Xb):
+            Xa, Xb = Xb, Xa
+            va, vb = vb, va
+        XM[0], XM[-1] = Xa, Xb
+        sf0, sf1 = srf_objs[s0], srf_objs[s1]
+        P0_s = sf0.eval(U0[:, 0], U0[:, 1])
+        P1_s = sf1.eval(U1[:, 0], U1[:, 1])
+
+        raw0, raw1 = trim_raw_uv[t0], trim_raw_uv[t1]
+        rev0 = np.linalg.norm(U0[-1] - raw0[0]) + np.linalg.norm(U0[0] - raw0[-1]) < np.linalg.norm(U0[0] - raw0[0]) + np.linalg.norm(U0[-1] - raw0[-1])
+        rev1 = np.linalg.norm(U1[-1] - raw1[0]) + np.linalg.norm(U1[0] - raw1[-1]) < np.linalg.norm(U1[0] - raw1[0]) + np.linalg.norm(U1[-1] - raw1[-1])
+        U0_t0 = U0[::-1] if rev0 else U0
+        P0_t0 = P0_s[::-1] if rev0 else P0_s
+        U1_t1 = U1[::-1] if rev1 else U1
+        P1_t1 = P1_s[::-1] if rev1 else P1_s
+
+        b3, dom3, deg3, ctrl3, U3 = _fit_nurbs_curve(XM, 3, tol_s=3e-5, tol_m=2.5e-4)
+        b20, dom20, deg20, ctrl20, U20 = _fit_nurbs_curve(U0_t0, 2, tol_s=3e-5, tol_m=2.5e-4, sf=sf0, X_ref=P0_t0, iso=iso0)
+        b21, dom21, deg21, ctrl21, U21 = _fit_nurbs_curve(U1_t1, 2, tol_s=3e-5, tol_m=2.5e-4, sf=sf1, X_ref=P1_t1, iso=iso1)
+
+        n_chk = max(240, min(600, len(XM) * 3))
+        S0_e = _sample_surface_curve_3d(sf0, deg20, ctrl20, U20, n_chk)
+        S1_e = _sample_surface_curve_3d(sf1, deg21, ctrl21, U21, n_chk)
+        C3_e = _eval_curve_fast(deg3, ctrl3, U3, np.linspace(U3[deg3], U3[len(ctrl3)], n_chk))
+        dff_new = max(_pt_to_poly_dist(S0_e, S1_e), _pt_to_poly_dist(S1_e, S0_e))
+        dfc_new = max(_pt_to_poly_dist(S0_e, C3_e), _pt_to_poly_dist(S1_e, C3_e))
+
+        # Monotone quality guard: check pre-SSI baseline if residual exceeds 0.001 mm
+        if dff_new > 1e-3:
+            ou0, ou1, och = orig_chains[ei]
+            _, _, odeg0, octrl0, oU0 = _make_poly_curve(ou0[[0, -1]] if iso0 in (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO) else ou0, 2)
+            _, _, odeg1, octrl1, oU1 = _make_poly_curve(ou1[[0, -1]] if iso1 in (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO) else ou1, 2)
+            _, _, odeg3, octrl3, oU3 = _make_poly_curve(och, 3)
+            oS0 = _sample_surface_curve_3d(sf0, odeg0, octrl0, oU0, n_chk)
+            oS1 = _sample_surface_curve_3d(sf1, odeg1, octrl1, oU1, n_chk)
+            dff_old = max(_pt_to_poly_dist(oS0, oS1), _pt_to_poly_dist(oS1, oS0))
+            if dff_old + 1e-6 < dff_new:
+                oC3 = _eval_curve_fast(odeg3, octrl3, oU3, np.linspace(oU3[odeg3], oU3[len(octrl3)], n_chk))
+                dfc_new = max(_pt_to_poly_dist(oS0, oC3), _pt_to_poly_dist(oS1, oC3))
+                dff_new = dff_old
+                end_gap = max(
+                    float(np.linalg.norm(P0_s[0] - Xa)), float(np.linalg.norm(P1_s[0] - Xa)),
+                    float(np.linalg.norm(P0_s[-1] - Xb)), float(np.linalg.norm(P1_s[-1] - Xb)),
+                )
+                tol_e = max(dfc_new, 0.5 * dff_new, end_gap, TOL_MIN)
+                e[4] = tol_e
+                vert_max_tol[va] = max(vert_max_tol[va], end_gap, TOL_MIN)
+                vert_max_tol[vb] = max(vert_max_tol[vb], end_gap, TOL_MIN)
+                edge_mismatches.append(dff_new)
+                continue
+
+        c3[e[0]] = b3
+        e[1] = dom3
+        c2[trims[t0][0]] = b20
+        trims[t0][1] = dom20
+        c2[trims[t1][0]] = b21
+        trims[t1][1] = dom21
+
+        end_a = max(float(np.linalg.norm(P0_s[0] - Xa)), float(np.linalg.norm(P1_s[0] - Xa)))
+        end_b = max(float(np.linalg.norm(P0_s[-1] - Xb)), float(np.linalg.norm(P1_s[-1] - Xb)))
+        tol_e = max(dfc_new, 0.5 * dff_new, end_a, end_b, TOL_MIN)
+        e[4] = tol_e
+        vert_max_tol[va] = max(vert_max_tol[va], end_a, TOL_MIN)
+        vert_max_tol[vb] = max(vert_max_tol[vb], end_b, TOL_MIN)
+        edge_mismatches.append(dff_new)
+
+    for vi, v in enumerate(verts):
+        v[2] = max(float(v[2]), vert_max_tol[vi])
+    if edge_mismatches:
+        arr = np.array(edge_mismatches)
+        stats["gap"] = float(arr.max())
+        stats["mismatch_p50"] = float(np.percentile(arr, 50))
+        stats["mismatch_p90"] = float(np.percentile(arr, 90))
+        stats["mismatch_over_1um"] = int((arr > 1e-3).sum())
+    return c2, c3, srf, verts, edges, trims, loops, faces
 
 
 def _group_loops(lps):
@@ -1122,37 +1917,6 @@ def _group_loops(lps):
             groups[0].append(h)  # a loop that runs across the seam: not decided by the plain test
     return groups
 
-
-
-def _set_render_meshes(brep, tris):
-    """Give every face the triangles it came from as its render mesh, so Rhino shades the file at once."""
-    try:
-        if not tris or len(tris) != len(brep.Faces):
-            return
-        for fc, xyz in zip(brep.Faces, tris):
-            if xyz is None or not len(xyz):
-                continue
-            # weld the corners of the face's own triangles, so the shading is smooth across the face
-            u, inv = np.unique(np.round(xyz, 7), axis=0, return_inverse=True)
-            inv = inv.reshape(-1, 3)
-            if not ((inv[:, 0] != inv[:, 1]) & (inv[:, 1] != inv[:, 2]) & (inv[:, 0] != inv[:, 2])).any():
-                # a face smaller than the rounding: keep its corners as they are, so that it still has a
-                # mesh (a viewer takes a Brep with a face without one as not meshed at all)
-                u, inv = np.unique(xyz, axis=0, return_inverse=True)
-            inv = inv.ravel()
-            m = rhino3dm.Mesh()
-            for x, y, z in u.tolist():
-                m.Vertices.Add(x, y, z)
-            for a, b, c in inv.reshape(-1, 3).tolist():
-                if a != b and b != c and a != c:
-                    m.Faces.AddFace(a, b, c)
-            m.Normals.ComputeNormals()
-            if fc.SetMesh(m, rhino3dm.MeshType.Render):
-                # the face now owns the mesh; the Python wrapper must never free it too (double free
-                # corrupts the heap), so it is leaked on purpose
-                ctypes.pythonapi.Py_IncRef(ctypes.py_object(m))
-    except Exception:
-        pass  # only a display aid
 
 
 # ---------------------------------------------------------------- the boolean tree
@@ -1234,8 +1998,6 @@ def _cut_top(model, n, top, per_span, refine, salt):
             rec["stats"] = st
             brep, ok, log = onbrep.make_brep(*parts)
             rec.update(brep=brep, ok=bool(ok and brep is not None), report=log)
-            if rec["ok"]:
-                _set_render_meshes(brep, st.pop("render", None))
             if not rec["ok"]:
                 rec["parts"] = parts
         except (CutError, KeyError, ValueError, IndexError) as ex:
@@ -1293,11 +2055,12 @@ def apply(model, per_span=PER_SPAN, progress=None):
         return
     faces = sum(r["stats"].get("faces", 0) for r in good)
     gap = max([r["stats"].get("gap", 0.0) for r in good] or [0.0])
-    note = (f"NURBS result: {len(good)} of {len(res)} pieces are closed NURBS polysurfaces ({faces} trimmed faces, "
-            f"checked valid by openNURBS, edges within {max(gap, 1e-6):.1g} mm) on the layer 'NURBS result'")
+    p50 = max([r["stats"].get("mismatch_p50", 0.0) for r in good] or [0.0])
+    note = (f"Final_Solid: {len(good)} of {len(res)} pieces are closed NURBS polysurfaces ({faces} trimmed faces, "
+            f"checked valid by openNURBS, median edge mismatch {p50:.2e} mm, max {max(gap, 1e-6):.2g} mm) on the layer 'Final_Solid'")
     copies = max([r["stats"].get("copies", 0) for r in res] or [0])
     if copies:
         note += f"; {copies} shapes that are copies lying on their original were joined as one"
     if len(good) < len(res):
-        note += f"; {len(res) - len(good)} pieces could not be built as NURBS and are only in the mesh on the layer 'Cut result'"
+        note += f"; {len(res) - len(good)} pieces could not be built as NURBS"
     model.notes.append(note)

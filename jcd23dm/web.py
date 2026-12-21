@@ -80,8 +80,8 @@ a.big{background:#1a7f37}
 <button id="cv" class="big" disabled>Convert to .3dm</button>
 <a id="dl" class="big" hidden></a>
 <div id="nrb" class="note" hidden><b>NURBS polysurfaces.</b> The download holds the cut design as closed NURBS
-polysurfaces on the layer &ldquo;NURBS result&rdquo; (made here, Rhino is not needed). The same shape as a mesh is on the
-hidden layer &ldquo;Cut result&rdquo;, the uncut shapes on the hidden layers &ldquo;Metal&rdquo; and &ldquo;Cutters&rdquo;.</div>
+polysurfaces on the layer &ldquo;Final_Solid&rdquo; (made here, Rhino is not needed). The exact input NURBS surfaces and creation curves are kept on the
+hidden layers &ldquo;Metal_Components&rdquo;, &ldquo;Cutters&rdquo; and &ldquo;Curves&rdquo;.</div>
 <div id="prog" hidden><i></i></div><div id="ptxt"></div>
 <div id="out"></div>
 <div class="note">Files stay on your computer.<br>Left-drag rotates, right-drag pans, wheel or + / &minus; zooms. Both views move together. Z is up, as in Rhino.</div>
@@ -212,7 +212,7 @@ async function load(c,src){   // -> entry {grp,box,mats,nv,nf,ns,np,info}, cache
     const mk=(color,metal)=>{const m=new THREE.MeshStandardMaterial({color,metalness:metal?0.45:0.1,roughness:metal?0.42:0.6,side:THREE.DoubleSide,wireframe:$('wire').checked});m.userData.std=[color,metal?0.45:0.1,metal?0.42:0.6];mats.push(m);return m};
     const gs=info.groups||[];
     if(gs.length>1){
-      const arr=gs.map((q,i)=>{g.addGroup(q.start*3,q.count*3,i);const metal=q.name==='Metal'||q.name==='Cut result';const m=mk(metal?0xe9c766:q.color,metal);m.visible=layerVis[q.name]!==false;layers[q.name]=m;return m});
+      const arr=gs.map((q,i)=>{g.addGroup(q.start*3,q.count*3,i);const metal=q.name==='Metal'||q.name==='Cut result'||q.name==='Final_Solid'||q.name==='Metal_Components';const m=mk(metal?0xe9c766:q.color,metal);m.visible=layerVis[q.name]!==false;layers[q.name]=m;return m});
       grp.add(new THREE.Mesh(g,arr));
     }else grp.add(new THREE.Mesh(g,mk(0xe9c766,true)));
   }
@@ -604,22 +604,20 @@ class Handler(BaseHTTPRequestHandler):
                     self.results[p["id"]] = _blob(dst)
                     nurbs_note = None
                     if p["kind"] == "iges" and getattr(p["model"], "nurbs", None):
-                        nurbs_note = next((x for x in p["model"].notes[::-1] if x.startswith("NURBS result")), None)
+                        nurbs_note = next((x for x in p["model"].notes[::-1] if x.startswith("Final_Solid") or x.startswith("NURBS result")), None)
                     self._prog(q, "Checking the .3dm", 10 + 60 * (n + 0.6) / len(todo))
                     model = p.get("model")
                     if model is not None and model.cut_mesh is not None and p["id"] in self.origs:
-                        # The cut mesh in the file is the one already shown as the original; re-reading
-                        # half a million triangles in Python would only add seconds. Check the file
-                        # holds every object, then reuse that geometry for the Result view.
+                        # Reuse the in-memory boolean preview mesh for fast WebGL preview without storing any mesh in the .3dm
                         import rhino3dm
                         f3 = rhino3dm.File3dm.Read(dst)
-                        want = (len(model.items) + len(model.cut_mesh) + len(model.extra)
+                        want = (len(model.items) + len(model.extra)
                                 + sum(1 for r in (model.nurbs or []) if r.get("ok") and r.get("brep") is not None))
                         if f3 is None or len(f3.Objects) != want:
                             raise IOError("the written .3dm does not contain every object")
                         groups = json.loads(unquote(self.origs[p["id"]][1])).get("groups", [])
                         info = json.dumps({"notes": [nurbs_note or "the NURBS solids are in the file on the hidden "
-                                                     "Metal and Cutters layers"], "counts": {}, "groups": groups})
+                                                     "Metal_Components and Cutters layers"], "counts": {}, "groups": groups})
                         self.geoms[p["id"]] = (self.origs[p["id"]][0], quote(info))
                         continue
                     g = preview3dm.geometry_from_3dm(dst)

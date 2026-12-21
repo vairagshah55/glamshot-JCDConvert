@@ -231,9 +231,8 @@ def apply(model, per_span=PER_SPAN, progress=None):
     if res is None:
         return
     model.cut_mesh, st = res
-    note = (f"{n} cutters subtracted from the metal: the Cut result layer holds the finished shape as "
-            f"{len(model.cut_mesh)} closed meshes; "
-            "the uncut NURBS shapes are kept as closed solids on the hidden Metal and Cutters layers")
+    note = (f"{n} cutters subtracted from the metal ({len(model.cut_mesh)} closed solid piece(s) evaluated for preview/verification); "
+            "the uncut NURBS shapes are kept on the hidden Metal_Components and Cutters layers")
     if st["sheets"]:
         note += f" ({st['sheets']} open surfaces could not be made solid and were left out of the cut)"
     model.notes.append(note)

@@ -38,7 +38,7 @@ MAGIC = b"SILKIDEA"
 _HDR = re.compile(rb"\x3a[\x02\x03\x20\x63]\x00\x00\x00[\x00-\x07]\x00[\x00-\xff]\x00")
 SURFACE, CURVE, GROUP, STONE = 3, 2, 0x20, 0x63
 BOOL_SUBTRACT = 4
-METAL, CUTTERS, STONES = "Metal", "Cutters", "Stones"
+METAL, CUTTERS, CURVES = "Metal_Components", "Cutters", "Curves"
 
 
 def _nodes(raw: bytes):
@@ -80,6 +80,7 @@ def _body(raw, nd):
     p += 4 + n * 16
     if t == CURVE:
         nd["pts"] = pts
+        nd["flags"] = struct.unpack_from("<4I", raw, p)
         return p + 16
     a, b = struct.unpack_from("<2I", raw, p)
     if a * b != n or min(a, b) < 2:
@@ -104,6 +105,18 @@ def _direction(net, closed, float0, float1):
     if len(cv) < 4:
         raise ValueError("too few control points")
     return cv, np.arange(len(cv) + 4, dtype=float)
+
+
+def _curve(nd):
+    pts = nd["pts"]
+    f = nd.get("flags", (0, 0, 0, 8))
+    if len(pts) == 2 and not f[2]:
+        return ("poly", pts)
+    try:
+        cv, ku = _direction(pts, f[2], f[0], f[1])
+        return ("ncurve", 3, cv, np.ones(len(cv)), list(ku))
+    except ValueError:
+        return ("poly", pts)
 
 
 def _surface(nd):
@@ -219,25 +232,33 @@ def read_jcd(raw: bytes) -> Model | None:
         except ValueError as ex:
             model.notes.append(f"one surface skipped: {ex}")
 
-    gems = cutters = 0
+    cutters = 0
     for nd in nodes:
         if nd["t"] != STONE or "matrix" not in nd:
             continue
         if nd["top"]["state"] & 2 and visible is not surfs:
             continue  # hidden, like the surfaces of hidden objects
+        if not nd["cut"]:
+            continue  # standalone gems are not reconstructed; reviewer places gems in Rhino
         try:
             mesh = stone_mesh(nd["matrix"])
         except (ValueError, np.linalg.LinAlgError):
             continue
-        if nd["cut"]:  # a stone used as the cutter of a boolean: it cuts its own seat
-            nd["mesh"] = mesh
-            cutters += 1
-            model.items.append(stone_nurbs(nd["matrix"]))
-            model.layers.append(CUTTERS)
-            nd["item"] = len(model.items) - 1
-        else:
-            gems += 1
-            model.extra.append((STONES, f"{nd['name']} {gems}", *mesh))
+        nd["mesh"] = mesh
+        cutters += 1
+        model.items.append(stone_nurbs(nd["matrix"]))
+        model.layers.append(CUTTERS)
+        nd["item"] = len(model.items) - 1
+
+    curves = 0
+    for nd in nodes:
+        if nd["t"] != CURVE or "pts" not in nd:
+            continue
+        if nd["top"]["state"] & 2 and visible is not surfs:
+            continue
+        model.items.append(_curve(nd))
+        model.layers.append(CURVES)
+        curves += 1
 
     def expr(nd):  # boolean tree over item indexes, see solid.cut
         if nd["t"] == SURFACE:
@@ -271,13 +292,12 @@ def read_jcd(raw: bytes) -> Model | None:
 
     for n, e in enumerate(model.tree):
         tag(e, f"t{n}")
-    model.counts[128] = len(model.items)
+    model.counts[128] = len(model.items) - curves
+    if curves:
+        model.counts[126] = curves
     hidden = len(surfs) - len(visible)
     if hidden:
         model.notes.append(f"{hidden} hidden surfaces in the file left out (same as JewelCAD's own IGES export)")
-    if gems:
-        model.notes.append(f"{gems} stones added on the Stones layer as round brilliant meshes "
-                           "(standard proportions; JewelCAD stores only their size and position)")
     if cutters:
         model.notes.append(f"{cutters} stone-shaped cutters found: each cuts a gem seat into the metal")
     multi = sum(1 for nd in nodes if nd["t"] == GROUP and nd.get("kind") == BOOL_SUBTRACT and nd["nchild"] > 2
