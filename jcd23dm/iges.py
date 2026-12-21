@@ -316,30 +316,42 @@ def to_3dm(model: Model, path: str, version: int | None = None) -> None:
         lyr = rhino3dm.Layer()
         lyr.Name = "Final_Solid"
         lyr.Color = LAYER_COLORS["Final_Solid"]
+        lyr.Visible = True
+        lyr.SetPersistentVisibility(True)
         attr = rhino3dm.ObjectAttributes()
         attr.LayerIndex = f.Layers.Add(lyr)
+        attr.Visible = True
         for k, r in enumerate(breps):
             attr.Name = f"polysurface {k + 1}"
             f.Objects.AddBrep(r["brep"], attr)
     names = list(model.layers) if len(model.layers) == len(model.items) else []
+    layer_vis = {}
     for name in dict.fromkeys(names + [x[0] for x in model.extra]):
         lyr = rhino3dm.Layer()
         lyr.Name = name
         lyr.Color = LAYER_COLORS.get(name, (128, 128, 128, 255))
-        if name in ("Cutters", "Curves") or (bool(breps) and name in ("Metal_Components", "Metal")):
-            lyr.Visible = False  # exact input surfaces and creation curves kept on hidden layers
+        vis = not (name in ("Cutters", "Curves") or (bool(breps) and name in ("Metal_Components", "Metal")))
+        lyr.Visible = vis
+        lyr.SetPersistentVisibility(vis)
+        layer_vis[name] = vis
         layer_ix[name] = f.Layers.Add(lyr)
     for name, label, v, fc in model.extra:
         from .writer import mesh_to_rhino
         attr = rhino3dm.ObjectAttributes()
         attr.LayerIndex = layer_ix[name]
+        attr.Visible = layer_vis.get(name, True)
         attr.Name = label
         f.Objects.AddMesh(mesh_to_rhino(v, fc), attr)
     for n, it in enumerate(model.items):
         kind = it[0]
         attr = rhino3dm.ObjectAttributes()
         if names:
-            attr.LayerIndex = layer_ix[model.layers[n]]
+            lname = model.layers[n]
+            attr.LayerIndex = layer_ix[lname]
+            # Mirror hidden-layer state onto ObjectAttributes.Visible so viewers that ignore
+            # Layer.Visible keep only Final_Solid visible. In Rhino, unhiding those layers
+            # also requires running Show.
+            attr.Visible = layer_vis.get(lname, True)
         if kind == "poly":
             pl = rhino3dm.Point3dList()
             for x, y, z in it[1]:

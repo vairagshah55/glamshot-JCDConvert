@@ -21,7 +21,7 @@ import collections
 import numpy as np
 import rhino3dm
 
-from . import onbrep
+from . import onbrep, rendermesh
 from .iges import _basis, _nurbs_surface
 from .solid import PER_SPAN, _clamp, _insert, _is_closed, _m, closed_item
 
@@ -1998,6 +1998,8 @@ def _cut_top(model, n, top, per_span, refine, salt):
             rec["stats"] = st
             brep, ok, log = onbrep.make_brep(*parts)
             rec.update(brep=brep, ok=bool(ok and brep is not None), report=log)
+            if rec["ok"]:
+                st["render_mesh"] = rendermesh.attach_from_parts(brep, parts)
             if not rec["ok"]:
                 rec["parts"] = parts
         except (CutError, KeyError, ValueError, IndexError) as ex:
