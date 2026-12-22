@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import rhino3dm
 
+from . import RHINO_FILE_VERSION
+
 UNITS = {
     1: rhino3dm.UnitSystem.Inches, 2: rhino3dm.UnitSystem.Millimeters, 4: rhino3dm.UnitSystem.Feet,
     6: rhino3dm.UnitSystem.Meters, 7: rhino3dm.UnitSystem.Kilometers, 10: rhino3dm.UnitSystem.Centimeters,
@@ -305,7 +307,7 @@ def _circle_nurbs(three):
 
 def to_3dm(model: Model, path: str, version: int | None = None) -> None:
     if version is None:
-        version = 7
+        version = RHINO_FILE_VERSION
     f = rhino3dm.File3dm()
     f.Settings.ModelUnitSystem = UNITS.get(model.units, rhino3dm.UnitSystem.Millimeters)
     f.Settings.ModelAbsoluteTolerance = 0.001
