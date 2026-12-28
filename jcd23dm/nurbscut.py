@@ -17,6 +17,7 @@ intersections to about the sampling tolerance.
 from __future__ import annotations
 
 import collections
+import copy
 
 import numpy as np
 import rhino3dm
@@ -498,6 +499,527 @@ def _mend_uv(P, T, tsid, surfs, UV):
     return mended
 
 
+def _boehm_insert_any(U, H, d, t):
+    """Single Boehm knot insertion at parameter t for a clamped degree-d homogeneous spline (U, H)."""
+    k = int(np.searchsorted(U, t, side="right")) - 1
+    n = len(H)
+    Q = np.empty((n + 1,) + H.shape[1:], float)
+    Q[:k - d + 1] = H[:k - d + 1]
+    Q[k + 1:] = H[k:]
+    for i in range(k - d + 1, k + 1):
+        den = U[i + d] - U[i]
+        a = 0.0 if den <= 0.0 else (t - U[i]) / den
+        Q[i] = (1.0 - a) * H[i - 1] + a * H[i]
+    return np.insert(U, k + 1, t), Q
+
+
+def _relocate_surf_seam(sf, ax, delta):
+    """Return a copy of periodic Surf `sf` with axis `ax`'s clamped seam shifted by `delta` (machine-exact)."""
+    import copy
+    d = sf.p if ax == 0 else sf.q
+    U = sf.ku if ax == 0 else sf.kv
+    H = sf.H if ax == 0 else sf.H.transpose(1, 0, 2)
+    lo, hi = float(U[d]), float(U[len(H)])
+    rng = hi - lo
+    delta = float(delta) % rng
+    if delta <= 1e-9 * rng or rng - delta <= 1e-9 * rng:
+        return sf
+    tc = lo + delta
+    Uw, Hw = U.copy(), H.copy()
+    tol_k = 1e-11 * max(rng, 1.0)
+    while int(np.sum(np.abs(Uw - tc) < tol_k)) < d:
+        Uw, Hw = _boehm_insert_any(Uw, Hw, d, tc)
+    i0 = int(np.flatnonzero(np.abs(Uw - tc) < tol_k)[0])
+    H_left = Hw[:i0]
+    U_left = np.concatenate([Uw[:i0], np.full(d + 1, tc)])
+    H_right = Hw[i0 - 1:]
+    U_right = np.concatenate([np.full(d + 1, tc), Uw[i0 + d:]])
+    t_join = lo + (rng - delta)
+    H_new = np.concatenate([H_right[:-1], H_left], axis=0)
+    H_new[-1] = H_new[0]
+    U_new = np.concatenate([U_right[:-d - 1] - delta, np.full(d, t_join), U_left[d + 1:] + (rng - delta)])
+    U_new[:d + 1] = lo
+    U_new[-d - 1:] = hi
+    sf2 = copy.copy(sf)
+    if ax == 0:
+        sf2.H, sf2.ku, sf2.nu = H_new, U_new, len(H_new)
+    else:
+        sf2.H, sf2.kv, sf2.nv = H_new.transpose(1, 0, 2), U_new, len(H_new)
+    sf2.w = sf2.H[:, :, 3]
+    sf2.c = sf2.H[:, :, :3] / sf2.w[:, :, None]
+    if sf2.seam[0]:
+        sf2.c[-1] = sf2.c[0]
+    if sf2.seam[1]:
+        sf2.c[:, -1] = sf2.c[:, 0]
+    sf2._blob = None
+    sf2._cks = None
+    return sf2
+
+
+def _is_pole_corners(sf, uv_arr):
+    pm = np.zeros(uv_arr.shape[:-1], bool)
+    for side, xp, val in (("W", 0, sf.lo[0]), ("E", 0, sf.hi[0]), ("S", 1, sf.lo[1]), ("N", 1, sf.hi[1])):
+        if sf.pole[side]:
+            pm |= np.abs(uv_arr[..., xp] - val) < 1e-8 * sf.range[xp]
+    return pm
+
+
+def _split_mesh_at_seam_line(Xp_arr, PT_arr, tsid_arr, UV_arr, surfs, s_target, ax, v_cut):
+    """Bisect any triangles on `s_target` that strictly straddle `v_cut` across both incident manifold triangles."""
+    sf = surfs[s_target]
+    rng = float(sf.range[ax])
+    eps_w = 1e-7 * rng
+    changed = False
+    for _ in range(8):
+        m_tris = np.flatnonzero(tsid_arr == s_target)
+        if not len(m_tris):
+            break
+        uv_s = UV_arr[m_tris]
+        pm = _is_pole_corners(sf, uv_s)
+        w = np.mod(uv_s[:, :, ax] - v_cut, rng)
+        w = np.where((w < eps_w) | (rng - w < eps_w), 0.0, w)
+
+        cand_edges = {}
+        for k in range(3):
+            k1 = (k + 1) % 3
+            mask_e = (~pm[:, k]) & (~pm[:, k1]) & (w[:, k] > 0.0) & (w[:, k1] > 0.0) & (np.abs(w[:, k] - w[:, k1]) > 0.5 * rng)
+            for li_t in np.flatnonzero(mask_e):
+                t_idx = int(m_tris[li_t])
+                pa, pb = int(PT_arr[t_idx, k]), int(PT_arr[t_idx, k1])
+                if pa == pb:
+                    continue
+                w0, w1 = float(w[li_t, k]), float(w[li_t, k1])
+                s0 = w0 - rng if w0 > 0.5 * rng else w0
+                s1 = w1 - rng if w1 > 0.5 * rng else w1
+                if s0 * s1 >= 0.0:
+                    continue
+                al = -s0 / (s1 - s0)
+                u_o = (1.0 - al) * float(uv_s[li_t, k, 1 - ax]) + al * float(uv_s[li_t, k1, 1 - ax])
+                ek = (min(pa, pb), max(pa, pb))
+                if ek not in cand_edges:
+                    cand_edges[ek] = (al if pa < pb else (1.0 - al), u_o)
+        if not cand_edges:
+            break
+
+        big = len(Xp_arr) + 2
+        ck_arr = np.array(sorted(cand_edges.keys()), np.int64)
+        ck_hash = ck_arr[:, 0] * big + ck_arr[:, 1]
+        e01 = np.sort(PT_arr[:, [0, 1]], axis=1)
+        e12 = np.sort(PT_arr[:, [1, 2]], axis=1)
+        e20 = np.sort(PT_arr[:, [2, 0]], axis=1)
+        hit_tris = np.flatnonzero(
+            np.isin(e01[:, 0] * big + e01[:, 1], ck_hash)
+            | np.isin(e12[:, 0] * big + e12[:, 1], ck_hash)
+            | np.isin(e20[:, 0] * big + e20[:, 1], ck_hash)
+        )
+
+        edge_tris = collections.defaultdict(list)
+        for t_idx in hit_tris:
+            t_idx = int(t_idx)
+            pt = PT_arr[t_idx]
+            for k in range(3):
+                ek = (min(int(pt[k]), int(pt[(k + 1) % 3])), max(int(pt[k]), int(pt[(k + 1) % 3])))
+                if ek in cand_edges:
+                    edge_tris[ek].append(t_idx)
+
+        busy_tris = set()
+        active_edges = {}
+        for ek, info in cand_edges.items():
+            inc = edge_tris.get(ek, ())
+            if inc and not any(t_i in busy_tris for t_i in inc):
+                active_edges[ek] = info
+                busy_tris.update(inc)
+        if not active_edges:
+            break
+
+        new_X = []
+        edge_new_pid = {}
+        edge_xyz = {}
+        base_pid = len(Xp_arr)
+        for ek, (al_c, u_other) in active_edges.items():
+            npid = base_pid + len(new_X)
+            sids_inc = {int(tsid_arr[t_i]) for t_i in edge_tris[ek]}
+            if len(sids_inc) == 1:
+                uv_pt = [0.0, 0.0]
+                uv_pt[ax] = v_cut
+                uv_pt[1 - ax] = u_other
+                xyz_m = sf.eval(np.array([uv_pt[0]]), np.array([uv_pt[1]]))[0]
+            else:
+                xyz_m = (1.0 - al_c) * Xp_arr[ek[0]] + al_c * Xp_arr[ek[1]]
+            xyz_m = np.asarray(xyz_m, float)
+            new_X.append(xyz_m)
+            edge_new_pid[ek] = npid
+            edge_xyz[ek] = xyz_m
+
+        del_mask = np.zeros(len(PT_arr), bool)
+        new_PT, new_tsid, new_UV = [], [], []
+        for ek, npid in edge_new_pid.items():
+            al_c, _ = active_edges[ek]
+            xyz_m = edge_xyz[ek]
+            for t_idx in edge_tris[ek]:
+                pt = [int(PT_arr[t_idx, 0]), int(PT_arr[t_idx, 1]), int(PT_arr[t_idx, 2])]
+                k0 = next(k for k in range(3) if (min(pt[k], pt[(k + 1) % 3]), max(pt[k], pt[(k + 1) % 3])) == ek)
+                k1, k2 = (k0 + 1) % 3, (k0 + 2) % 3
+                pa, pb, pc = pt[k0], pt[k1], pt[k2]
+                al = al_c if pa < pb else (1.0 - al_c)
+                ts_cur = int(tsid_arr[t_idx])
+                uv_t = UV_arr[t_idx]
+                uv0, uv1, uv2 = uv_t[k0], uv_t[k1], uv_t[k2]
+                if ts_cur == s_target:
+                    uvm = np.empty(2, float)
+                    uvm[ax] = v_cut
+                    uvm[1 - ax] = (1.0 - al) * float(uv0[1 - ax]) + al * float(uv1[1 - ax])
+                else:
+                    sf_m = surfs[ts_cur]
+                    uvm = (1.0 - al) * uv0 + al * uv1
+                    for ax_m in (0, 1):
+                        if sf_m.seam[ax_m] and abs(uv0[ax_m] - uv1[ax_m]) > 0.5 * sf_m.range[ax_m]:
+                            lo_m, rng_m = float(sf_m.lo[ax_m]), float(sf_m.range[ax_m])
+                            w0_m = (uv0[ax_m] - lo_m) % rng_m
+                            w1_m = (uv1[ax_m] - lo_m) % rng_m
+                            if w0_m - w1_m > 0.5 * rng_m:
+                                w1_m += rng_m
+                            elif w1_m - w0_m > 0.5 * rng_m:
+                                w0_m += rng_m
+                            uvm[ax_m] = lo_m + (((1.0 - al) * w0_m + al * w1_m) % rng_m)
+                    uvm = _project(sf_m, xyz_m[None, :], uvm[None, :], rounds=6)[0]
+                del_mask[t_idx] = True
+                new_PT.append((pa, npid, pc))
+                new_PT.append((npid, pb, pc))
+                new_tsid.append(ts_cur)
+                new_tsid.append(ts_cur)
+                new_UV.append(np.vstack([uv0, uvm, uv2]))
+                new_UV.append(np.vstack([uvm, uv1, uv2]))
+
+        Xp_arr = np.vstack([Xp_arr, np.asarray(new_X, float)])
+        PT_arr = np.vstack([PT_arr[~del_mask], np.asarray(new_PT, np.int64)])
+        tsid_arr = np.concatenate([tsid_arr[~del_mask], np.asarray(new_tsid, np.int64)])
+        UV_arr = np.vstack([UV_arr[~del_mask], np.asarray(new_UV, float)])
+        changed = True
+    return Xp_arr, PT_arr, tsid_arr, UV_arr, changed
+
+
+def _assign_shifted_seam_uv(sf, uv_s, ax, v_cut):
+    """Vectorized mapping of triangle corner UVs on periodic axis `ax` into `[lo, hi]` after shifting seam to `v_cut`."""
+    lo, hi, rng = float(sf.lo[ax]), float(sf.hi[ax]), float(sf.range[ax])
+    pm = _is_pole_corners(sf, uv_s)
+    w = np.mod(uv_s[:, :, ax] - v_cut, rng)
+    eps_w = 1e-7 * rng
+    on_s = (~pm) & ((w < eps_w) | (rng - w < eps_w))
+    w = np.where(on_s, 0.0, w)
+    off = (~pm) & (~on_s)
+    off_cnt = off.sum(axis=1)
+    off_sum = np.where(off, w, 0.0).sum(axis=1)
+    hi_tri = np.where(off_cnt > 0, (off_sum / np.maximum(off_cnt, 1)) > 0.5 * rng, False)
+    w_adj = np.where(on_s, np.where(hi_tri[:, None], rng, 0.0), w)
+    np_mask = ~pm
+    out = np.clip(lo + w_adj, lo, hi)
+    np_cnt = np_mask.sum(axis=1, keepdims=True)
+    np_mean = np.where(np_mask, out, 0.0).sum(axis=1, keepdims=True) / np.maximum(np_cnt, 1)
+    out = np.where(pm & (np_cnt > 0), np_mean, out)
+    uv_new = uv_s.copy()
+    uv_new[:, :, ax] = out
+    return uv_new
+
+
+def _relocate_periodic_seams(P, T, pid, tsid, surfs):
+    """Relocate periodic surface seams away from surviving patch interiors and oscillating boundary cuts,
+    and unwrap seam-straddling triangle UVs continuously without destructive seam-wall clamping."""
+    surfs = dict(surfs)
+    PT_arr = np.asarray(pid[T], np.int64).copy()
+    tsid_arr = np.asarray(tsid, np.int64).copy()
+    UV_arr = np.asarray(P[T][:, :, 3:5], float).copy()
+    _mend_uv(P, T, tsid_arr, surfs, UV_arr)
+
+    npos = int(pid.max()) + 1
+    Xp_arr = np.zeros((npos, 3), float)
+    Xp_arr[PT_arr.ravel()] = P[T.ravel(), :3]
+
+    # Group triangle indices by surface id in O(N log N) once
+    order_s = np.argsort(tsid_arr, kind="stable")
+    sorted_s = tsid_arr[order_s]
+    splits_s = np.flatnonzero(np.concatenate([[True], sorted_s[1:] != sorted_s[:-1], [True]]))
+    s_to_tris = {int(sorted_s[splits_s[i]]): order_s[splits_s[i]:splits_s[i + 1]] for i in range(len(splits_s) - 1)}
+
+    tier2_cands = []
+    for s, m in s_to_tris.items():
+        sf = surfs[s]
+        if not (sf.seam[0] or sf.seam[1]):
+            continue
+        uv_s = UV_arr[m].copy()
+        pm = _is_pole_corners(sf, uv_s)
+        for ax in (0, 1):
+            if not sf.seam[ax]:
+                continue
+            lo, hi, rng = float(sf.lo[ax]), float(sf.hi[ax]), float(sf.range[ax])
+            vals = uv_s[:, :, ax]
+            e_eps = 1e-8 * rng
+            vals = np.where(np.abs(vals - lo) < e_eps, lo, np.where(np.abs(vals - hi) < e_eps, hi, vals))
+            uv_s[:, :, ax] = vals
+            np_vals = vals[~pm]
+            if not len(np_vals):
+                continue
+            touches_seam = bool(((np_vals - lo) < 1e-4 * rng).any() and ((hi - np_vals) < 1e-4 * rng).any())
+            w_all = np.mod(vals - lo, rng)
+            cnt_np = (~pm).sum(axis=1)
+            segs = []
+            i3 = np.flatnonzero(cnt_np == 3)
+            if len(i3):
+                ws = np.sort(w_all[i3], axis=1)
+                g0, g1, g2 = ws[:, 1] - ws[:, 0], ws[:, 2] - ws[:, 1], rng - (ws[:, 2] - ws[:, 0])
+                mx = np.argmax(np.stack([g0, g1, g2], 1), axis=1)
+                c2_m = mx == 2
+                if c2_m.any():
+                    segs.extend(zip(ws[c2_m, 0].tolist(), ws[c2_m, 2].tolist()))
+                c0_m = mx == 0
+                if c0_m.any():
+                    segs.extend((float(v), rng) for v in ws[c0_m, 1])
+                    segs.extend((0.0, float(v)) for v in ws[c0_m, 0])
+                    touches_seam = True
+                c1_m = mx == 1
+                if c1_m.any():
+                    segs.extend((float(v), rng) for v in ws[c1_m, 2])
+                    segs.extend((0.0, float(v)) for v in ws[c1_m, 1])
+                    touches_seam = True
+            for ti in np.flatnonzero(cnt_np == 2):
+                v2 = w_all[ti, ~pm[ti]]
+                a, b = float(min(v2[0], v2[1])), float(max(v2[0], v2[1]))
+                if b - a <= 0.5 * rng:
+                    segs.append((a, b))
+                else:
+                    segs.append((b, rng))
+                    segs.append((0.0, a))
+                    touches_seam = True
+            for ti in np.flatnonzero(cnt_np == 1):
+                v1 = float(w_all[ti, ~pm[ti]][0])
+                segs.append((v1, v1))
+
+            segs.sort()
+            merged = []
+            for ai, bi in segs:
+                if merged and ai <= merged[-1][1] + 1e-8 * rng:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], bi))
+                else:
+                    merged.append((ai, bi))
+            gaps = [(merged[k + 1][0] - merged[k][1], 0.5 * (merged[k + 1][0] + merged[k][1])) for k in range(len(merged) - 1)]
+            wg = (merged[0][0] + rng) - merged[-1][1]
+            gaps.append((wg, (merged[-1][1] + 0.5 * wg) % rng))
+            best_gap, best_mid = max(gaps)
+
+            if best_gap > 1e-3 * rng:
+                if not touches_seam:
+                    UV_arr[m] = uv_s
+                    continue
+                grid_c = (sf.us if ax == 0 else sf.vs)[1:-1] - lo
+                dists = np.abs(((grid_c - best_mid + 0.5 * rng) % rng) - 0.5 * rng)
+                delta = float(grid_c[int(dists.argmin())]) if (len(dists) and dists.min() <= 0.25 * best_gap) else float(best_mid)
+                surfs[s] = sf = _relocate_surf_seam(sf, ax, delta)
+                uv_s = _assign_shifted_seam_uv(sf, uv_s, ax, lo + delta)
+                UV_arr[m] = uv_s
+            else:
+                UV_arr[m] = uv_s
+                tier2_cands.append((s, ax))
+
+    def build_mates(pt_a):
+        ha = pt_a.ravel()
+        hb = pt_a[:, [1, 2, 0]].ravel()
+        bg = int(pt_a.max()) + 2
+        ky = ha * bg + hb
+        sr = np.argsort(ky, kind="stable")
+        ks_ = ky[sr]
+        ps = np.searchsorted(ks_, hb * bg + ha)
+        ok_m = (ps < len(ks_)) & (ks_[np.minimum(ps, len(ks_) - 1)] == hb * bg + ha)
+        return sr[np.minimum(ps, len(ks_) - 1)], bool(ok_m.all())
+
+    if tier2_cands:
+        M_arr, closed_ok = build_mates(PT_arr)
+        if closed_ok:
+            # Vectorized multi-surface (>=3 distinct surfaces) corner pids
+            flat_p = PT_arr.ravel()
+            flat_s = np.repeat(tsid_arr, 3)
+            ord_ps = np.lexsort((flat_s, flat_p))
+            fp_s, fs_s = flat_p[ord_ps], flat_s[ord_ps]
+            uniq_mask = np.ones(len(fp_s), bool)
+            uniq_mask[1:] = (fp_s[1:] != fp_s[:-1]) | (fs_s[1:] != fs_s[:-1])
+            srf_deg = np.bincount(fp_s[uniq_mask], minlength=len(Xp_arr))
+            corner_mask_pid = srf_deg >= 3
+
+            dirty_mates = False
+            for s, ax in tier2_cands:
+                if dirty_mates:
+                    M_arr, closed_ok = build_mates(PT_arr)
+                    if not closed_ok:
+                        break
+                    if len(corner_mask_pid) < len(Xp_arr):
+                        corner_mask_pid = np.pad(corner_mask_pid, (0, len(Xp_arr) - len(corner_mask_pid)))
+                    dirty_mates = False
+                sf = surfs[s]
+                lo, hi, rng = float(sf.lo[ax]), float(sf.hi[ax]), float(sf.range[ax])
+                m_tris = np.flatnonzero(tsid_arr == s)
+                if len(m_tris) < 2:
+                    continue
+                uv_s = UV_arr[m_tris]
+                pm = _is_pole_corners(sf, uv_s)
+                local_ix = np.full(len(PT_arr), -1, np.int64)
+                local_ix[m_tris] = np.arange(len(m_tris), dtype=np.int64)
+
+                # Vectorized adjacency & boundary extraction on m_tris
+                h_all = (m_tris[:, None] * 3 + np.arange(3)[None, :]).ravel()
+                hm_all = M_arr[h_all]
+                tm_all = hm_all // 3
+                same_s = tsid_arr[tm_all] == s
+                li_rep = np.repeat(np.arange(len(m_tris), dtype=np.int64), 3)
+                k0_rep = np.tile(np.array([0, 1, 2], np.int64), len(m_tris))
+                k1_rep = (k0_rep + 1) % 3
+
+                int_idx = np.flatnonzero(same_s)
+                lj_int = local_ix[tm_all[int_idx]]
+                fwd = li_rep[int_idx] < lj_int
+                int_f = int_idx[fwd]
+                li_a = li_rep[int_f]
+                lj_a = lj_int[fwd]
+                k0_a = k0_rep[int_f]
+                k1_a = k1_rep[int_f]
+                hm_f = hm_all[int_f]
+                km0_a = (hm_f % 3 + 1) % 3
+                km1_a = hm_f % 3
+
+                def find_p(arr, a):
+                    while arr[a] != a:
+                        arr[a] = arr[arr[a]]
+                        a = arr[a]
+                    return a
+
+                par_3d = list(range(len(m_tris)))
+                par_uv0 = list(range(len(m_tris)))
+                ok0_arr = (pm[li_a, k0_a] & pm[lj_a, km0_a]) | (np.abs(uv_s[li_a, k0_a, ax] - uv_s[lj_a, km0_a, ax]) < 0.5 * rng)
+                ok1_arr = (pm[li_a, k1_a] & pm[lj_a, km1_a]) | (np.abs(uv_s[li_a, k1_a, ax] - uv_s[lj_a, km1_a, ax]) < 0.5 * rng)
+                uv_join = ok0_arr & ok1_arr
+                for idx_e in range(len(li_a)):
+                    a_i, b_i = int(li_a[idx_e]), int(lj_a[idx_e])
+                    ra, rb = find_p(par_3d, a_i), find_p(par_3d, b_i)
+                    if ra != rb:
+                        par_3d[rb] = ra
+                    if uv_join[idx_e]:
+                        ua, ub = find_p(par_uv0, a_i), find_p(par_uv0, b_i)
+                        if ua != ub:
+                            par_uv0[ub] = ua
+                n_3d = len({find_p(par_3d, i) for i in range(len(m_tris))})
+                n_uv0 = len({find_p(par_uv0, i) for i in range(len(m_tris))})
+                if n_uv0 <= n_3d:
+                    continue
+
+                bnd_idx = np.flatnonzero(~same_s)
+                li_b, k0_b, k1_b = li_rep[bnd_idx], k0_rep[bnd_idx], k1_rep[bnd_idx]
+                valid_b = ~(pm[li_b, k0_b] & pm[li_b, k1_b])
+                li_b, k0_b, k1_b = li_b[valid_b], k0_b[valid_b], k1_b[valid_b]
+                ka_b = np.where(pm[li_b, k0_b], k1_b, k0_b)
+                kb_b = np.where(pm[li_b, k1_b], k0_b, k1_b)
+                bnd_arr = np.column_stack([uv_s[li_b, ka_b, ax], uv_s[li_b, kb_b, ax]]) if len(li_b) else np.zeros((0, 2))
+
+                pt_s = PT_arr[m_tris]
+                c_hit = corner_mask_pid[pt_s] & (~pm)
+                corner_arr = np.unique(np.mod(uv_s[:, :, ax][c_hit] - lo, rng)) if c_hit.any() else np.empty(0)
+
+                raw_grid = (sf.us if ax == 0 else sf.vs)[1:-1]
+                step_g = max(1, len(raw_grid) // 48)
+                cands = raw_grid[::step_g]
+                best_score = None
+                best_vcut = None
+                eps_c = 1e-7 * rng
+
+                for v_cut in cands:
+                    v_cut = float(v_cut)
+                    d_off = v_cut - lo
+                    if len(corner_arr):
+                        cd = np.abs(((corner_arr - d_off + 0.5 * rng) % rng) - 0.5 * rng)
+                        if cd.min() < 2e-3 * rng:
+                            continue
+                    w = np.mod(uv_s[:, :, ax] - v_cut, rng)
+                    on_s = (~pm) & ((w < eps_c) | (rng - w < eps_c))
+                    w = np.where(on_s, 0.0, w)
+                    off = (~pm) & (~on_s)
+                    off_cnt = off.sum(axis=1)
+                    wo_min = np.where(off, w, np.inf).min(axis=1)
+                    wo_max = np.where(off, w, -np.inf).max(axis=1)
+                    strad_t = (off_cnt >= 2) & ((wo_max - wo_min) > 0.5 * rng)
+                    hi_f = np.where(off_cnt > 0, (np.where(off, w, 0.0).sum(axis=1) / np.maximum(off_cnt, 1)) > 0.5 * rng, False)
+                    w_adj = np.where(on_s, np.where(hi_f[:, None], rng, 0.0), w)
+                    np_cnt = (~pm).sum(axis=1)
+                    w_mid = np.where(np_cnt > 0, np.where(~pm, w_adj, 0.0).sum(axis=1) / np.maximum(np_cnt, 1), 0.5 * rng)
+
+                    par_c = list(range(len(m_tris)))
+                    can_join = (~strad_t[li_a]) & (~strad_t[lj_a]) & (np.abs(w_mid[li_a] - w_mid[lj_a]) < 0.5 * rng)
+                    for idx_e in np.flatnonzero(can_join):
+                        ua, ub = find_p(par_c, int(li_a[idx_e])), find_p(par_c, int(lj_a[idx_e]))
+                        if ua != ub:
+                            par_c[ub] = ua
+                    non_strad = np.flatnonzero(~strad_t)
+                    n_uv_c = len({find_p(par_c, int(i)) for i in non_strad}) if len(non_strad) else n_uv0
+                    if len(bnd_arr):
+                        wb = np.mod(bnd_arr - v_cut, rng)
+                        on_b = (wb < eps_c) | (rng - wb < eps_c)
+                        b_cross = int((on_b[:, 0] | on_b[:, 1] | (np.abs(wb[:, 0] - wb[:, 1]) > 0.5 * rng)).sum())
+                        clr = float(np.minimum(wb, rng - wb).min())
+                    else:
+                        b_cross = 0
+                        clr = 0.5 * rng
+                    sc = (n_uv_c, b_cross, int(strad_t.sum()), -clr)
+                    if best_score is None or sc < best_score:
+                        best_score = sc
+                        best_vcut = v_cut
+
+                if best_vcut is not None and best_score[0] < n_uv0:
+                    Xp_arr, PT_arr, tsid_arr, UV_arr, did_split = _split_mesh_at_seam_line(
+                        Xp_arr, PT_arr, tsid_arr, UV_arr, surfs, s, ax, best_vcut
+                    )
+                    dirty_mates = dirty_mates or did_split
+                    surfs[s] = sf_new = _relocate_surf_seam(sf, ax, best_vcut - lo)
+                    m_now = np.flatnonzero(tsid_arr == s)
+                    UV_arr[m_now] = _assign_shifted_seam_uv(sf_new, UV_arr[m_now], ax, best_vcut)
+
+    # Continuously bisect any remaining genuine off-seam straddling triangles instead of wall-clamping
+    order_s2 = np.argsort(tsid_arr, kind="stable")
+    sorted_s2 = tsid_arr[order_s2]
+    splits_s2 = np.flatnonzero(np.concatenate([[True], sorted_s2[1:] != sorted_s2[:-1], [True]]))
+    strad_jobs = []
+    for i in range(len(splits_s2) - 1):
+        s = int(sorted_s2[splits_s2[i]])
+        sf = surfs[s]
+        if not (sf.seam[0] or sf.seam[1]):
+            continue
+        m_now = order_s2[splits_s2[i]:splits_s2[i + 1]]
+        uv_now = UV_arr[m_now]
+        pm = _is_pole_corners(sf, uv_now)
+        for ax in (0, 1):
+            if not sf.seam[ax]:
+                continue
+            lo, rng = float(sf.lo[ax]), float(sf.range[ax])
+            w = np.mod(uv_now[:, :, ax] - lo, rng)
+            eps_w = 1e-6 * rng
+            off = (~pm) & (w >= eps_w) & (rng - w >= eps_w)
+            wo_min = np.where(off, w, np.inf).min(axis=1)
+            wo_max = np.where(off, w, -np.inf).max(axis=1)
+            if ((off.sum(axis=1) >= 2) & ((wo_max - wo_min) > 0.5 * rng)).any():
+                strad_jobs.append((s, ax))
+    for s, ax in strad_jobs:
+        sf = surfs[s]
+        lo = float(sf.lo[ax])
+        Xp_arr, PT_arr, tsid_arr, UV_arr, _ = _split_mesh_at_seam_line(
+            Xp_arr, PT_arr, tsid_arr, UV_arr, surfs, s, ax, lo
+        )
+        m_now = np.flatnonzero(tsid_arr == s)
+        UV_arr[m_now] = _assign_shifted_seam_uv(sf, UV_arr[m_now], ax, lo)
+
+    nt_out = len(PT_arr)
+    P_out = np.empty((nt_out * 3, 5), float)
+    P_out[:, :3] = Xp_arr[PT_arr.ravel()]
+    P_out[:, 3:5] = UV_arr.reshape(-1, 2)
+    T_out = np.arange(nt_out * 3, dtype=np.int64).reshape(nt_out, 3)
+    pid_out = PT_arr.ravel()
+    return P_out, T_out, pid_out, tsid_arr, surfs
+
+
 def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
     """One closed piece of the mesh result -> the lists for onbrep.encode_brep plus statistics.
 
@@ -511,6 +1033,10 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
     if not keep.all():
         T, PT, tsid = T[keep], PT[keep], tsid[keep]
         nt = len(T)
+    if _pass == 0:
+        P, T, pid, tsid, surfs = _relocate_periodic_seams(P, T, pid, tsid, surfs)
+        nt = len(T)
+        PT = pid[T]
     while _pass:  # welding can leave two triangles back to back on the same three vertices: drop both
         srt3 = np.sort(PT, axis=1)
         _, inv3, cnt3 = np.unique(srt3, axis=0, return_inverse=True, return_counts=True)
@@ -526,8 +1052,6 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
     FREE = np.zeros((nt, 3), np.int8)
     sids = np.unique(tsid)
     stats_straddle = [0]
-    if _pass == 0:  # later rounds start from (u, v) that were already checked
-        _mend_uv(P, T, tsid, surfs, UV)
     for s in sids:
         sf = surfs[int(s)]
         m = tsid == s
@@ -536,28 +1060,26 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
             e = 1e-9 * sf.range[x]
             uv[:, :, x][np.abs(uv[:, :, x] - sf.lo[x]) < e] = sf.lo[x]
             uv[:, :, x][np.abs(uv[:, :, x] - sf.hi[x]) < e] = sf.hi[x]
-        for x in (0, 1):
-            if not sf.seam[x]:
-                continue
-            # a triangle with corners on both sides of the seam: the corners on the wrong side are
-            # really on the seam itself, seen from this triangle's side
-            vals = uv[:, :, x]
-            strad = np.ptp(vals, axis=1) > 0.5 * sf.range[x]
-            if strad.any():
-                vs_ = vals[strad]
-                dist = np.minimum(vs_ - sf.lo[x], sf.hi[x] - vs_)
-                mid = sf.lo[x] + 0.5 * sf.range[x]
-                hi_side = vs_[np.arange(len(vs_)), dist.argmax(axis=1)] > mid
-                wrong = (vs_ > mid) != hi_side[:, None]
-                vs_[wrong] = np.where(hi_side, sf.hi[x], sf.lo[x])[:, None].repeat(3, 1)[wrong]
-                vals[strad] = vs_
-                stats_straddle[0] += int(strad.sum())
         pole, free = POLE[m], FREE[m]
         for side, x, val in (("W", 0, sf.lo[0]), ("E", 0, sf.hi[0]), ("S", 1, sf.lo[1]), ("N", 1, sf.hi[1])):
             if sf.pole[side]:
                 at = uv[:, :, x] == val
                 pole |= at
                 free[at] = 1 - x
+        for x in (0, 1):
+            if not sf.seam[x]:
+                continue
+            # Non-pole corners sitting right on the seam take the side (lo vs hi) of their triangle's interior corners
+            vals = uv[:, :, x]
+            lo_x, hi_x, rng_x = float(sf.lo[x]), float(sf.hi[x]), float(sf.range[x])
+            on_seam = (~pole) & ((vals == lo_x) | (vals == hi_x))
+            if on_seam.any():
+                off_seam = (~pole) & (~on_seam)
+                for ti in np.flatnonzero(on_seam.any(axis=1)):
+                    if off_seam[ti].any():
+                        hi_side = float(vals[ti, off_seam[ti]].mean()) > lo_x + 0.5 * rng_x
+                        vals[ti, on_seam[ti]] = hi_x if hi_side else lo_x
+                        stats_straddle[0] += 1
         UV[m], POLE[m], FREE[m] = uv, pole, free
 
     # ---- nodes: (position, surface, side of the seam). Corners of one node share one (u, v).
@@ -1188,13 +1710,33 @@ def _crease_knots(sf, axis):
     ck = getattr(sf, "_cks", None)
     if ck is None:
         res = []
-        for k, d, n in ((sf.ku, sf.p, sf.nu), (sf.kv, sf.q, sf.nv)):
+        for ax, (k, d, n) in enumerate(((sf.ku, sf.p, sf.nu), (sf.kv, sf.q, sf.nv))):
             inner = k[d + 1:n]
+            cands = []
             if len(inner):
                 u, cnt = np.unique(np.round(inner, 11), return_counts=True)
-                res.append([float(v) for v, c in zip(u, cnt) if c >= d])
-            else:
-                res.append([])
+                for v, c in zip(u, cnt):
+                    if c < d:
+                        continue
+                    eps = 1e-6 * sf.range[ax]
+                    other_lo, other_hi = sf.lo[1 - ax], sf.hi[1 - ax]
+                    ts_o = np.linspace(other_lo + 0.13 * (other_hi - other_lo), other_hi - 0.13 * (other_hi - other_lo), 5)
+                    if ax == 0:
+                        _, dm, _ = sf.eval(np.full(5, max(sf.lo[0], v - eps)), ts_o, True)
+                        _, dp, _ = sf.eval(np.full(5, min(sf.hi[0], v + eps)), ts_o, True)
+                    else:
+                        _, _, dm = sf.eval(ts_o, np.full(5, max(sf.lo[1], v - eps)), True)
+                        _, _, dp = sf.eval(ts_o, np.full(5, min(sf.hi[1], v + eps)), True)
+                    nm = np.linalg.norm(dm, axis=1)
+                    np_ = np.linalg.norm(dp, axis=1)
+                    ok = (nm > 1e-10) & (np_ > 1e-10)
+                    if not ok.any():
+                        cands.append(float(v))
+                        continue
+                    cos_a = np.clip((dm[ok] * dp[ok]).sum(1) / (nm[ok] * np_[ok]), -1.0, 1.0)
+                    if float(cos_a.min()) < 0.999998:
+                        cands.append(float(v))
+            res.append(cands)
         sf._cks = ck = res
     return ck[axis]
 
@@ -2208,11 +2750,13 @@ def _cut_top(model, n, top, per_span, refine, salt):
     man = build(top)
     if man is None or man.is_empty():
         return out
+    man_bb = man.bounding_box()
+    man_ext = max(man_bb[3] - man_bb[0], man_bb[4] - man_bb[1], man_bb[5] - man_bb[2], 1e-12)
     for piece in man.decompose():
         # a leftover with no thickness (where two shapes meet in the symmetry plane): nothing to model
         bb = piece.bounding_box()
         ext = max(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2], 1e-12)
-        if piece.volume() < 1e-9 * ext ** 3 or min(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]) < 1e-7 * ext:
+        if piece.volume() < max(1e-9 * ext ** 3, 1e-9 * man_ext ** 3) or min(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]) < 1e-7 * ext:
             continue
         rec = {"top": n, "brep": None, "ok": False, "report": "", "stats": {}}
         try:
@@ -2246,6 +2790,540 @@ MAXPASS = 40
 RCOND = 1e-9
 
 
+def _unclamp_cubic_ends(ku_clamped):
+    """Convert a mult-4 clamped cubic knot vector into a mult-3-at-boundary open knot vector accepted by solid._clamp."""
+    ku = np.array(ku_clamped, float).copy()
+    ku[0] = ku[1] - 1.0
+    ku[-1] = ku[-2] + 1.0
+    return ku
+
+
+def _extract_tube_or_dome(item):
+    """Classify a non-rational bicubic surface with one periodic axis and one open/1-pole axis."""
+    if not item or item[0] != "nsurf":
+        return None
+    _, p, q, c, w, ku, kv = item
+    if p != 3 or q != 3:
+        return None
+    c, w = np.array(c, float), np.array(w, float)
+    ku, kv = np.array(ku, float), np.array(kv, float)
+    if not np.allclose(w, 1.0):
+        return None
+    u_per = _is_closed(c, ku)
+    v_per = _is_closed(c.transpose(1, 0, 2), kv)
+    if u_per == v_per:
+        return None
+    if u_per:
+        c = c.transpose(1, 0, 2).copy()
+        ku, kv = kv.copy(), ku.copy()
+    ku_c, c_u = _clamp(ku, c)
+    ku_c = np.array(ku_c, float)
+    c_u = np.array(c_u, float)
+    kv_c, ct = _clamp(kv, c_u.transpose(1, 0, 2))
+    c_uv = np.array(ct, float).transpose(1, 0, 2)
+    kv_c = np.array(kv_c, float)
+    size = max(float(np.ptp(c_uv.reshape(-1, 3), axis=0).max()), 1e-9)
+    eps = 1e-5 * size
+    w_pole = bool(np.ptp(c_uv[0], axis=0).max() < eps)
+    e_pole = bool(np.ptp(c_uv[-1], axis=0).max() < eps)
+    return {
+        "c_u": c_u, "ku": ku_c, "kv_raw": kv, "c_uv": c_uv, "kv": kv_c,
+        "w_pole": w_pole, "e_pole": e_pole, "size": size,
+    }
+
+
+def _eval_clamped_u3(c_arr, ku_c, u_val):
+    B = _basis(len(c_arr), 3, ku_c, np.array([u_val], float))[0]
+    return np.einsum("i,ijk->jk", B, c_arr)
+
+
+def _slice_clamped_u3(c_arr, ku_c, u_a, u_b):
+    u0, u1 = float(ku_c[3]), float(ku_c[len(c_arr)])
+    u_a = max(u0, min(u1, float(u_a)))
+    u_b = max(u0, min(u1, float(u_b)))
+    U = ku_c.copy()
+    C = c_arr.copy()
+    for t in (u_a, u_b):
+        mult = int(np.sum(np.abs(U - t) < 1e-11))
+        for _ in range(4 - mult):
+            U, C = _boehm_insert_any(U, C, 3, t)
+    i0 = int(np.flatnonzero(np.abs(U - u_a) < 1e-11)[-1]) - 3
+    i1 = int(np.flatnonzero(np.abs(U - u_b) < 1e-11)[0])
+    return C[i0:i1], U[i0:i1 + 4] - u_a
+
+
+def _get_tube_meta(item, meta_cache):
+    if meta_cache is None:
+        return _extract_tube_or_dome(item)
+    key = id(item)
+    if key not in meta_cache:
+        meta_cache[key] = _extract_tube_or_dome(item)
+    return meta_cache[key]
+
+
+def _fuse_mirror_tubes(item_a, item_b, meta_cache=None):
+    """Generically fuse two mirror-symmetric open cubic tubes (either closing at both ends into a doubly-periodic
+    ring, or crossing/touching an axis-aligned symmetry plane into one C1-continuous open cubic tube)."""
+    ta = _get_tube_meta(item_a, meta_cache)
+    tb = _get_tube_meta(item_b, meta_cache)
+    if ta is None or tb is None:
+        return None
+    if ta["w_pole"] or ta["e_pole"] or tb["w_pole"] or tb["e_pole"]:
+        return None
+    if ta["c_u"].shape != tb["c_u"].shape or not np.allclose(ta["kv_raw"], tb["kv_raw"]):
+        return None
+    cA, kuA, kv_raw = ta["c_u"], ta["ku"], ta["kv_raw"]
+    cB, kuB = tb["c_u"], tb["ku"]
+    size = ta["size"]
+
+    # Case A: Both open ends coincide in 3D -> fuse into one doubly-periodic closed ring without end-caps
+    d00 = float(np.linalg.norm(ta["c_uv"][0] - tb["c_uv"][0], axis=-1).max())
+    d11 = float(np.linalg.norm(ta["c_uv"][-1] - tb["c_uv"][-1], axis=-1).max())
+    if max(d00, d11) < 1e-3 * size:
+        LA = float(kuA[-1] - kuA[0])
+        kuA_0 = kuA - kuA[0]
+        kuB_rev = kuB[-1] - kuB[::-1]
+        cA_cl, cB_cl = ta["c_uv"], tb["c_uv"]
+        c_ring = np.concatenate([cA_cl, cB_cl[::-1][1:]], axis=0)
+        c_ring[-1] = c_ring[0]
+        ku_ring = np.concatenate([kuA_0[:-1], LA + kuB_rev[4:]])
+        w = np.ones(c_ring.shape[:2], float)
+        return ("nsurf", 3, 3, c_ring, w, list(map(float, ku_ring)), list(map(float, ta["kv"])))
+
+    # Case B: Mirror reflection across an axis-aligned plane x_ax = c0 where one end touches/overshoots c0
+    best_ax = None
+    for ax in range(3):
+        c0 = 0.5 * float(cA[..., ax].mean() + cB[..., ax].mean())
+        cB_m = cB.copy()
+        cB_m[..., ax] = 2.0 * c0 - cB_m[..., ax]
+        if float(np.linalg.norm(cA - cB_m, axis=-1).max()) < 1e-3 * size:
+            best_ax = (ax, c0)
+            break
+    if best_ax is None:
+        return None
+    ax, c0 = best_ax
+    x0 = float(ta["c_uv"][0, :, ax].mean() - c0)
+    x1 = float(ta["c_uv"][-1, :, ax].mean() - c0)
+    cA_w = cA.copy()
+    if abs(x0) < abs(x1):
+        cA_w = cA_w[::-1].copy()
+        kuA_w = kuA[-1] - kuA[::-1]
+        x0, x1 = x1, x0
+    else:
+        kuA_w = kuA - kuA[0]
+    LA = float(kuA_w[-1])
+    if abs(x0) < 0.1 * size:
+        return None
+    if x0 * x1 > 0 and abs(x1) > 0.05:
+        return None
+
+    us = np.linspace(0.0, LA, 401)
+    xs = np.array([_eval_clamped_u3(cA_w, kuA_w, u)[:, ax].mean() - c0 for u in us])
+    sgn = np.sign(x0)
+    cross = np.flatnonzero(xs * sgn <= 0.0)
+    if len(cross):
+        idx = int(cross[0])
+        if idx == 0:
+            return None
+        f = float(xs[idx - 1]) / float(xs[idx - 1] - xs[idx] + 1e-30)
+        u_cut = float(us[idx - 1] + f * (us[idx] - us[idx - 1]))
+    else:
+        u_cut = LA
+
+    c_half, ku_half = _slice_clamped_u3(cA_w, kuA_w, 0.0, u_cut)
+    Lh = float(ku_half[-1])
+    last_span = Lh - float(ku_half[-5])
+    if last_span > 1e-6:
+        ku_half, c_half = _boehm_insert_any(ku_half, c_half, 3, Lh - 0.15 * last_span)
+
+    tan_vec = (c_half[-1] - c_half[-2]).mean(axis=0)
+    tan_len = float(np.linalg.norm(tan_vec))
+    if tan_len < 1e-9 or abs(tan_vec[ax]) / tan_len < 0.85:
+        return None
+
+    c_left = c_half[:-1].copy()
+    c_right = c_left[::-1].copy()
+    c_right[..., ax] = 2.0 * c0 - c_right[..., ax]
+    c_fused = np.concatenate([c_left, c_right], axis=0)
+    ku_fused = np.concatenate([ku_half[:-2], 2.0 * Lh - ku_half[4:-4][::-1], np.full(4, 2.0 * Lh)])
+    ku_open = _unclamp_cubic_ends(ku_fused)
+    w = np.ones(c_fused.shape[:2], float)
+    return ("nsurf", 3, 3, c_fused, w, list(map(float, ku_open)), list(map(float, kv_raw)))
+
+
+def _fuse_dome_and_shaft(item_cap, item_shaft, meta_cache=None):
+    """Generically fuse a coaxial 1-pole periodic cubic dome cap onto the matching open end of a periodic cubic shaft."""
+    tc = _get_tube_meta(item_cap, meta_cache)
+    ts = _get_tube_meta(item_shaft, meta_cache)
+    if tc is None or ts is None:
+        return None
+    if (tc["w_pole"] ^ tc["e_pole"]) and not (ts["w_pole"] or ts["e_pole"]):
+        pass
+    elif (ts["w_pole"] ^ ts["e_pole"]) and not (tc["w_pole"] or tc["e_pole"]):
+        tc, ts = ts, tc
+    else:
+        return None
+
+    cC_uv, kuC, kvC = tc["c_uv"].copy(), tc["ku"].copy(), tc["kv"].copy()
+    if tc["e_pole"]:
+        cC_uv = cC_uv[::-1].copy()
+        kuC = kuC[-1] - kuC[::-1]
+    else:
+        kuC = kuC - kuC[0]
+    Lc = float(kuC[-1])
+    pole_pt = cC_uv[0, 0].copy()
+
+    cS_u, kuS, kvS_raw = ts["c_u"].copy(), ts["ku"].copy(), ts["kv_raw"].copy()
+    cS_uv = ts["c_uv"].copy()
+    d0 = float(np.linalg.norm(cS_uv[0].mean(0) - cC_uv[-1].mean(0)))
+    d1 = float(np.linalg.norm(cS_uv[-1].mean(0) - cC_uv[-1].mean(0)))
+    if d0 < d1:
+        cS_u = cS_u[::-1].copy()
+        cS_uv = cS_uv[::-1].copy()
+        kuS = kuS[-1] - kuS[::-1]
+    else:
+        kuS = kuS - kuS[0]
+    Ls = float(kuS[-1])
+
+    skirt_ring = cC_uv[-1]
+    skirt_cent = skirt_ring.mean(0)
+    axis_dir = pole_pt - skirt_cent
+    cap_h = float(np.linalg.norm(axis_dir))
+    if cap_h < 1e-6:
+        return None
+    axis_dir /= cap_h
+    r_cap = float(np.linalg.norm((skirt_ring - skirt_cent) - np.outer((skirt_ring - skirt_cent) @ axis_dir, axis_dir), axis=1).mean())
+
+    us_s = np.linspace(0.0, Ls, 201)
+    sh_rings = np.array([_eval_clamped_u3(cS_uv, kuS, u) for u in us_s])
+    sh_cents = sh_rings.mean(axis=1)
+    sh_h = (sh_cents - skirt_cent) @ axis_dir
+    sh_top_h = float(sh_h[-1])
+    if not (-0.15 * cap_h <= sh_top_h <= 0.85 * cap_h):
+        return None
+    top_lat = float(np.linalg.norm((sh_cents[-1] - skirt_cent) - sh_top_h * axis_dir))
+    if top_lat > 0.35 * r_cap:
+        return None
+    r_sh = float(np.linalg.norm((sh_rings[-1] - sh_cents[-1]) - np.outer((sh_rings[-1] - sh_cents[-1]) @ axis_dir, axis_dir), axis=1).mean())
+    if abs(r_sh - r_cap) > 0.20 * max(r_cap, 1e-6):
+        return None
+
+    uc_s = np.linspace(0.0, Lc, 201)
+    cap_rings = np.array([_eval_clamped_u3(cC_uv, kuC, u) for u in uc_s])
+    cap_cents = cap_rings.mean(axis=1)
+    cap_hs = (cap_cents - skirt_cent) @ axis_dir
+    cap_rs = np.array([
+        np.linalg.norm((cap_rings[i] - cap_cents[i]) - np.outer((cap_rings[i] - cap_cents[i]) @ axis_dir, axis_dir), axis=1).mean()
+        for i in range(len(uc_s))
+    ])
+    r_max_c = float(cap_rs.max())
+    dome_end_idx = int(np.flatnonzero(cap_rs >= 0.985 * r_max_c)[0])
+    h_dome_shoulder = float(cap_hs[dome_end_idx])
+
+    h_join = min(0.92 * h_dome_shoulder, max(sh_top_h, 0.02 * cap_h))
+    ic = max(2, int(np.argmin(np.abs(cap_hs - h_join))))
+    u_c_cut = float(uc_s[ic])
+    h_join_actual = float(cap_hs[ic])
+
+    blend_gap = 0.25 * r_cap
+    is_idx = max(3, min(len(us_s) - 2, int(np.argmin(np.abs(sh_h - (h_join_actual - blend_gap))))))
+    u_s_cut = float(us_s[is_idx])
+
+    cS_keep, kuS_keep = _slice_clamped_u3(cS_u, kuS, 0.0, u_s_cut)
+    cC_keep, kuC_keep = _slice_clamped_u3(cC_uv, kuC, 0.0, u_c_cut)
+
+    tmp = np.array([1.0, 0.0, 0.0]) if abs(axis_dir[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(axis_dir, tmp)
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(axis_dir, e1)
+
+    nv_raw = len(cS_u[0])
+    n_per = nv_raw - 3
+    vs0, vs1 = float(kvS_raw[3]), float(kvS_raw[nv_raw])
+    vs_samp = np.linspace(vs0, vs1, max(96, n_per * 8), endpoint=False)
+    Bs_raw = _basis(nv_raw, 3, kvS_raw, vs_samp)
+    Bs_per = Bs_raw[:, :n_per].copy()
+    Bs_per[:, :3] += Bs_raw[:, n_per:]
+
+    ring_s = Bs_per @ cS_keep[-1, :n_per, :]
+    cs_cent = ring_s.mean(0)
+    th_s = np.arctan2((ring_s - cs_cent) @ e2, (ring_s - cs_cent) @ e1)
+
+    vc0, vc1 = float(kvC[3]), float(kvC[len(cC_keep[0])])
+    vc_dense = np.linspace(vc0, vc1, 720, endpoint=False)
+    Bc_dense = _basis(len(cC_keep[0]), 3, kvC, vc_dense)
+    ring_c_join = Bc_dense @ cC_keep[-1]
+    cc_cent = ring_c_join.mean(0)
+    th_c = np.arctan2((ring_c_join - cc_cent) @ e2, (ring_c_join - cc_cent) @ e1)
+
+    th_c_unw = np.unwrap(th_c)
+    if th_c_unw[-1] < th_c_unw[0]:
+        vc_ord = vc_dense[::-1]
+        th_ord = np.unwrap(th_c[::-1])
+    else:
+        vc_ord = vc_dense
+        th_ord = th_c_unw
+    th_ext = np.concatenate([th_ord - 2 * np.pi, th_ord, th_ord + 2 * np.pi])
+    vc_ext = np.concatenate([vc_ord, vc_ord, vc_ord])
+    vc_matched = np.mod(np.interp(th_s, th_ext, vc_ext) - vc0, vc1 - vc0) + vc0
+    Bc_match = _basis(len(cC_keep[0]), 3, kvC, vc_matched)
+
+    pinv_Bs = np.linalg.pinv(Bs_per, rcond=1e-10)
+    cap_rows_in_sh = []
+    for ri in range(len(cC_keep) - 1, -1, -1):
+        if ri == 0:
+            c_per = np.repeat(pole_pt[None, :], n_per, axis=0)
+        else:
+            c_per = pinv_Bs @ (Bc_match @ cC_keep[ri])
+        cap_rows_in_sh.append(np.concatenate([c_per, c_per[:3]], axis=0))
+    cC_in_sh = np.array(cap_rows_in_sh, float)
+
+    Lc_k = float(kuC_keep[-1])
+    kuC_up = Lc_k - kuC_keep[::-1]
+    Ls_k = float(kuS_keep[-1])
+    c_fused = np.concatenate([cS_keep[:-1], cC_in_sh[1:]], axis=0)
+    ku_fused = np.concatenate([kuS_keep[:-2], Ls_k + kuC_up[4:]])
+    ku_open = _unclamp_cubic_ends(ku_fused)
+    w = np.ones(c_fused.shape[:2], float)
+    return ("nsurf", 3, 3, c_fused, w, list(map(float, ku_open)), list(map(float, kvS_raw)))
+
+
+def _items_identical_3a(it_a, it_b):
+    if not it_a or not it_b or it_a[0] != "nsurf" or it_b[0] != "nsurf":
+        return False
+    if it_a[1] != it_b[1] or it_a[2] != it_b[2]:
+        return False
+    ca, cb = np.asarray(it_a[3], float), np.asarray(it_b[3], float)
+    if ca.shape != cb.shape:
+        return False
+    kua, kub = np.asarray(it_a[5], float), np.asarray(it_b[5], float)
+    kva, kvb = np.asarray(it_a[6], float), np.asarray(it_b[6], float)
+    if len(kua) != len(kub) or len(kva) != len(kvb):
+        return False
+    sz = max(float(np.ptp(ca.reshape(-1, 3), axis=0).max()), 1e-9)
+    return (
+        float(np.abs(ca - cb).max()) <= 1e-7 * sz
+        and float(np.abs(np.asarray(it_a[4], float) - np.asarray(it_b[4], float)).max()) <= 1e-7
+        and float(np.abs(kua - kub).max()) <= 1e-9
+        and float(np.abs(kva - kvb).max()) <= 1e-9
+    )
+
+
+def _ctrl_bbox_3a(it):
+    if not it or it[0] != "nsurf":
+        return None
+    pts = np.asarray(it[3], float).reshape(-1, 3)
+    return np.concatenate([pts.min(0), pts.max(0)])
+
+
+def _synthesize_3a_expr(m2, expr, surf_cache=None, meta_cache=None):
+    """Rewrite a CSG expression on `m2` (appending synthesized items to `m2.items`) by fusing coaxial
+    1-pole dome+shaft pairs and mirror-overlapping open cubic tubes."""
+    if surf_cache is None:
+        surf_cache = {}
+    if meta_cache is None:
+        meta_cache = {}
+    bbox_cache = {}
+    expr_man_cache = {}
+
+    def get_bb(idx):
+        if idx not in bbox_cache:
+            bbox_cache[idx] = _ctrl_bbox_3a(m2.items[idx])
+        return bbox_cache[idx]
+
+    def bb_near(ia, ib, pad=0.06):
+        ba, bb = get_bb(ia), get_bb(ib)
+        if ba is None or bb is None:
+            return False
+        return bool(np.all((ba[:3] - pad <= bb[3:]) & (bb[:3] <= ba[3:] + pad)))
+
+    def eval_fast(e):
+        key = repr(e)
+        if key not in expr_man_cache:
+            man, _, _ = _eval_expr_manifold(m2, e, per_span=4, salt=0, surf_cache=surf_cache)
+            expr_man_cache[key] = man
+        return expr_man_cache[key]
+
+    def flatten_u(kids):
+        out = []
+        for k in kids:
+            if k is None:
+                continue
+            if k[0] == "u":
+                out.extend(flatten_u(k[1]))
+            else:
+                out.append(k)
+        return out
+
+    def is_dup_leaf(ia, ib):
+        if _items_identical_3a(m2.items[ia], m2.items[ib]):
+            return True
+        if not bb_near(ia, ib, pad=0.02):
+            return False
+        ma, mb = eval_fast(("s", ia)), eval_fast(("s", ib))
+        if ma is None or mb is None:
+            return False
+        va, vb = ma.volume(), mb.volume()
+        if va <= 1e-9 or vb <= 1e-9 or abs(va - vb) > 5e-3 * max(va, vb):
+            return False
+        bba, bbb = np.array(ma.bounding_box()), np.array(mb.bounding_box())
+        ext = max(float((bba[3:] - bba[:3]).max()), 1e-12)
+        if float(np.abs(bba - bbb).max()) >= 0.02 * ext:
+            return False
+        return (min(va, vb) - (ma ^ mb).volume()) < 5e-3 * min(va, vb)
+
+    def dedup_s_nodes(nodes):
+        out, seen = [], []
+        for k in nodes:
+            if k[0] == "s":
+                if any(is_dup_leaf(k[1], p) for p in seen):
+                    continue
+                seen.append(k[1])
+            out.append(k)
+        return out
+
+    def unroll_diff(e):
+        cuts = []
+        cur = e
+        while cur is not None and cur[0] == "d":
+            if cur[2] is not None:
+                cuts.append(cur[2])
+            cur = cur[1]
+        pos = dedup_s_nodes(flatten_u([cur])) if cur is not None else []
+        return pos, cuts
+
+    def wrap_diff(pos_list, cuts):
+        if not pos_list:
+            return None
+        base = pos_list[0] if len(pos_list) == 1 else ("u", list(pos_list))
+        for c in cuts:
+            base = ("d", base, c)
+        return base
+
+    def transform(e):
+        if e is None or e[0] in ("s", "g"):
+            return e
+        if e[0] == "d":
+            p_new = transform(e[1])
+            return ("d", p_new, e[2]) if p_new is not None else None
+        if e[0] != "u":
+            return e
+
+        kids = dedup_s_nodes(flatten_u([transform(k) for k in e[1]]))
+        if len(kids) <= 1:
+            return kids[0] if kids else None
+
+        # 1. Direct ("s", idx) sibling fusions: coaxial dome+shaft, then mirror open tubes
+        used = set()
+        s_pos = [i for i, k in enumerate(kids) if k[0] == "s"]
+        replacements = {}
+        for ii, ia in enumerate(s_pos):
+            if ia in used:
+                continue
+            id_a = kids[ia][1]
+            for ib in s_pos[ii + 1:]:
+                if ib in used:
+                    continue
+                id_b = kids[ib][1]
+                if not bb_near(id_a, id_b):
+                    continue
+                f_item = _fuse_dome_and_shaft(m2.items[id_a], m2.items[id_b], meta_cache)
+                if f_item is None:
+                    f_item = _fuse_mirror_tubes(m2.items[id_a], m2.items[id_b], meta_cache)
+                if f_item is not None:
+                    new_id = len(m2.items)
+                    m2.items.append(f_item)
+                    used.add(ia)
+                    used.add(ib)
+                    replacements[ia] = ("s", new_id)
+                    break
+        if used:
+            next_kids = []
+            for i, k in enumerate(kids):
+                if i in replacements:
+                    next_kids.append(replacements[i])
+                elif i not in used:
+                    next_kids.append(k)
+            kids = next_kids
+
+        # 2. Cross-branch mirror open-tube fusion across ("d", ...) children in the same union
+        d_pos = [i for i, k in enumerate(kids) if k[0] == "d"]
+        if len(d_pos) >= 2:
+            used_d = set()
+            extra_kids = []
+            for ii, ia in enumerate(d_pos):
+                if ia in used_d:
+                    continue
+                pos_a, cuts_a = unroll_diff(kids[ia])
+                s_in_a = [p for p in pos_a if p[0] == "s"]
+                if not s_in_a:
+                    continue
+                for ib in d_pos[ii + 1:]:
+                    if ib in used_d:
+                        continue
+                    pos_b, cuts_b = unroll_diff(kids[ib])
+                    s_in_b = [p for p in pos_b if p[0] == "s"]
+                    if not s_in_b:
+                        continue
+                    paired_a, paired_b, fused_nodes = set(), set(), []
+                    for sa in s_in_a:
+                        if sa[1] in paired_a:
+                            continue
+                        for sb in s_in_b:
+                            if sb[1] in paired_b or not bb_near(sa[1], sb[1]):
+                                continue
+                            f_item = _fuse_mirror_tubes(m2.items[sa[1]], m2.items[sb[1]], meta_cache)
+                            if f_item is not None:
+                                new_id = len(m2.items)
+                                m2.items.append(f_item)
+                                paired_a.add(sa[1])
+                                paired_b.add(sb[1])
+                                fused_nodes.append((sa[1], sb[1], new_id))
+                                break
+                    if not fused_nodes:
+                        continue
+                    comb_cuts = cuts_a + cuts_b
+                    accepted = []
+                    for sa_i, sb_i, nid in fused_nodes:
+                        mo = eval_fast(("u", [wrap_diff([("s", sa_i)], cuts_a), wrap_diff([("s", sb_i)], cuts_b)]))
+                        mc = eval_fast(wrap_diff([("s", nid)], comb_cuts))
+                        if mo is not None and mc is not None and mo.volume() > 1e-9:
+                            dv_rel = abs(mc.volume() - mo.volume()) / mo.volume()
+                            bb_diff = float(np.max(np.abs(np.array(mc.bounding_box()) - np.array(mo.bounding_box()))))
+                            if dv_rel <= 3e-3 and bb_diff <= 0.05:
+                                accepted.append((sa_i, sb_i, nid))
+                    if accepted:
+                        acc_a = {x[0] for x in accepted}
+                        acc_b = {x[1] for x in accepted}
+                        rem_a = [p for p in pos_a if not (p[0] == "s" and p[1] in acc_a)]
+                        rem_b = [p for p in pos_b if not (p[0] == "s" and p[1] in acc_b)]
+                        ea_new = wrap_diff(rem_a, cuts_a)
+                        eb_new = wrap_diff(rem_b, cuts_b)
+                        if ea_new is not None:
+                            extra_kids.append(ea_new)
+                        if eb_new is not None:
+                            extra_kids.append(eb_new)
+                        extra_kids.append(wrap_diff([("s", nid) for _, _, nid in accepted], comb_cuts))
+                        used_d.add(ia)
+                        used_d.add(ib)
+                        break
+            if used_d:
+                kids = [k for i, k in enumerate(kids) if i not in used_d] + extra_kids
+
+        return kids[0] if len(kids) == 1 else ("u", kids)
+
+    return transform(expr)
+
+
+def _synthesize_3a_model(model):
+    """Return shallow-copied model with Stage 2 (3A) NURBS surface synthesis applied to `model.tree`."""
+    m2 = copy.copy(model)
+    m2.items = list(model.items)
+    surf_cache, meta_cache = {}, {}
+    m2.tree = [_synthesize_3a_expr(m2, top, surf_cache, meta_cache) for top in model.tree]
+    return m2
+
+
 def cut(model, per_span=PER_SPAN, progress=None, refine=True, tries=TRIES):
     """Evaluate model.tree. -> list of {"top", "brep", "ok", "report", "stats"} (one per closed piece).
 
@@ -2253,13 +3331,14 @@ def cut(model, per_span=PER_SPAN, progress=None, refine=True, tries=TRIES):
     (a seam that crosses a cut at a bad spot is the usual cause); the attempt with most good pieces wins."""
     if not AVAILABLE or not getattr(model, "tree", None):
         return []
+    m_work = _synthesize_3a_model(model)
     out = []
-    for n, top in enumerate(model.tree):
+    for n, top in enumerate(m_work.tree):
         if progress:
-            progress(n, len(model.tree))
+            progress(n, len(m_work.tree))
         best = None
         for salt in range(max(1, tries)):
-            recs = _cut_top(model, n, top, per_span, refine, salt)
+            recs = _cut_top(m_work, n, top, per_span, refine, salt)
             bad = sum(1 for r in recs if not r["ok"])
             if best is None or bad < best[0]:
                 best = (bad, recs)
@@ -2556,6 +3635,11 @@ def cut_components(model, per_span=PER_SPAN, progress=None, refine=True):
         return []
     eval_cache = {}
     specs = decompose_components(model, per_span=per_span, eval_cache=eval_cache)
+    m_comp = copy.copy(model)
+    m_comp.items = list(model.items)
+    meta_cache = {}
+    for sp in specs:
+        sp["expr"] = _synthesize_3a_expr(m_comp, sp["expr"], eval_cache, meta_cache)
     attempts = [(per_span, 0)]
     for ps_try in (max(per_span * 2, 12), max(per_span * 3, 16)):
         if ps_try > per_span:
@@ -2578,7 +3662,7 @@ def cut_components(model, per_span=PER_SPAN, progress=None, refine=True):
             "volume": 0.0,
             "shells": 0,
         }
-        man, surfs, dup_drop = _eval_expr_manifold(model, sp["expr"], per_span=ps_try, salt=salt_try, surf_cache=eval_cache)
+        man, surfs, dup_drop = _eval_expr_manifold(m_comp, sp["expr"], per_span=ps_try, salt=salt_try, surf_cache=eval_cache)
         if man is None or man.is_empty():
             rec["report"] = "empty solid"
             return [rec], False
