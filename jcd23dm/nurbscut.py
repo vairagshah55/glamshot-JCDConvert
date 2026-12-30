@@ -2756,7 +2756,8 @@ def _cut_top(model, n, top, per_span, refine, salt):
         # a leftover with no thickness (where two shapes meet in the symmetry plane): nothing to model
         bb = piece.bounding_box()
         ext = max(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2], 1e-12)
-        if piece.volume() < max(1e-9 * ext ** 3, 1e-9 * man_ext ** 3) or min(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]) < 1e-7 * ext:
+        vol_lim = max(1e-9 * ext ** 3, 1e-9 * man_ext ** 3) if ENABLE_MAN_EXT_DUST_FILTER else (1e-9 * ext ** 3)
+        if piece.volume() < vol_lim or min(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]) < 1e-7 * ext:
             continue
         rec = {"top": n, "brep": None, "ok": False, "report": "", "stats": {}}
         try:
@@ -2861,7 +2862,15 @@ def _get_tube_meta(item, meta_cache):
     return meta_cache[key]
 
 
-def _fuse_mirror_tubes(item_a, item_b, meta_cache=None):
+ENABLE_GALLERY_MERGE = True
+ENABLE_PRONG_MERGE = True
+ENABLE_APPROX_MIRROR_TUBE_FUSION = False
+ENABLE_DEDUP_S_NODES = True
+ENABLE_FLATTEN_U = False
+ENABLE_MAN_EXT_DUST_FILTER = True
+
+
+def _fuse_mirror_tubes(item_a, item_b, meta_cache=None, allow_approx_mirror=None):
     """Generically fuse two mirror-symmetric open cubic tubes (either closing at both ends into a doubly-periodic
     ring, or crossing/touching an axis-aligned symmetry plane into one C1-continuous open cubic tube)."""
     ta = _get_tube_meta(item_a, meta_cache)
@@ -2879,7 +2888,7 @@ def _fuse_mirror_tubes(item_a, item_b, meta_cache=None):
     # Case A: Both open ends coincide in 3D -> fuse into one doubly-periodic closed ring without end-caps
     d00 = float(np.linalg.norm(ta["c_uv"][0] - tb["c_uv"][0], axis=-1).max())
     d11 = float(np.linalg.norm(ta["c_uv"][-1] - tb["c_uv"][-1], axis=-1).max())
-    if max(d00, d11) < 1e-3 * size:
+    if ENABLE_GALLERY_MERGE and max(d00, d11) < 1e-3 * size:
         LA = float(kuA[-1] - kuA[0])
         kuA_0 = kuA - kuA[0]
         kuB_rev = kuB[-1] - kuB[::-1]
@@ -2889,6 +2898,11 @@ def _fuse_mirror_tubes(item_a, item_b, meta_cache=None):
         ku_ring = np.concatenate([kuA_0[:-1], LA + kuB_rev[4:]])
         w = np.ones(c_ring.shape[:2], float)
         return ("nsurf", 3, 3, c_ring, w, list(map(float, ku_ring)), list(map(float, ta["kv"])))
+
+    if allow_approx_mirror is None:
+        allow_approx_mirror = ENABLE_APPROX_MIRROR_TUBE_FUSION
+    if not allow_approx_mirror:
+        return None
 
     # Case B: Mirror reflection across an axis-aligned plane x_ax = c0 where one end touches/overshoots c0
     best_ax = None
@@ -2953,6 +2967,8 @@ def _fuse_mirror_tubes(item_a, item_b, meta_cache=None):
 
 def _fuse_dome_and_shaft(item_cap, item_shaft, meta_cache=None):
     """Generically fuse a coaxial 1-pole periodic cubic dome cap onto the matching open end of a periodic cubic shaft."""
+    if not ENABLE_PRONG_MERGE:
+        return None
     tc = _get_tube_meta(item_cap, meta_cache)
     ts = _get_tube_meta(item_shaft, meta_cache)
     if tc is None or ts is None:
@@ -3175,7 +3191,7 @@ def _synthesize_3a_expr(m2, expr, surf_cache=None, meta_cache=None):
     def dedup_s_nodes(nodes):
         out, seen = [], []
         for k in nodes:
-            if k[0] == "s":
+            if k is not None and k[0] == "s":
                 if any(is_dup_leaf(k[1], p) for p in seen):
                     continue
                 seen.append(k[1])
@@ -3189,7 +3205,12 @@ def _synthesize_3a_expr(m2, expr, surf_cache=None, meta_cache=None):
             if cur[2] is not None:
                 cuts.append(cur[2])
             cur = cur[1]
-        pos = dedup_s_nodes(flatten_u([cur])) if cur is not None else []
+        if cur is None:
+            pos = []
+        else:
+            pos = flatten_u([cur]) if ENABLE_FLATTEN_U else [cur]
+            if ENABLE_DEDUP_S_NODES:
+                pos = dedup_s_nodes(pos)
         return pos, cuts
 
     def wrap_diff(pos_list, cuts):
@@ -3204,18 +3225,25 @@ def _synthesize_3a_expr(m2, expr, surf_cache=None, meta_cache=None):
         if e is None or e[0] in ("s", "g"):
             return e
         if e[0] == "d":
+            if e[1] is None:
+                return e
             p_new = transform(e[1])
             return ("d", p_new, e[2]) if p_new is not None else None
         if e[0] != "u":
             return e
 
-        kids = dedup_s_nodes(flatten_u([transform(k) for k in e[1]]))
-        if len(kids) <= 1:
-            return kids[0] if kids else None
+        raw_kids = [transform(k) for k in e[1]]
+        kids = flatten_u(raw_kids) if ENABLE_FLATTEN_U else list(raw_kids)
+        if ENABLE_DEDUP_S_NODES:
+            kids = dedup_s_nodes(kids)
+        if not kids:
+            return None if ENABLE_FLATTEN_U else ("u", kids)
+        if ENABLE_FLATTEN_U and len(kids) == 1:
+            return kids[0]
 
         # 1. Direct ("s", idx) sibling fusions: coaxial dome+shaft, then mirror open tubes
         used = set()
-        s_pos = [i for i, k in enumerate(kids) if k[0] == "s"]
+        s_pos = [i for i, k in enumerate(kids) if k is not None and k[0] == "s"]
         replacements = {}
         for ii, ia in enumerate(s_pos):
             if ia in used:
@@ -3247,7 +3275,7 @@ def _synthesize_3a_expr(m2, expr, surf_cache=None, meta_cache=None):
             kids = next_kids
 
         # 2. Cross-branch mirror open-tube fusion across ("d", ...) children in the same union
-        d_pos = [i for i, k in enumerate(kids) if k[0] == "d"]
+        d_pos = [i for i, k in enumerate(kids) if k is not None and k[0] == "d"]
         if len(d_pos) >= 2:
             used_d = set()
             extra_kids = []
@@ -3310,7 +3338,7 @@ def _synthesize_3a_expr(m2, expr, surf_cache=None, meta_cache=None):
             if used_d:
                 kids = [k for i, k in enumerate(kids) if i not in used_d] + extra_kids
 
-        return kids[0] if len(kids) == 1 else ("u", kids)
+        return kids[0] if (ENABLE_FLATTEN_U and len(kids) == 1) else ("u", kids)
 
     return transform(expr)
 
