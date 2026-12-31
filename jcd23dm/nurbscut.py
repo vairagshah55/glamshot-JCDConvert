@@ -16,8 +16,10 @@ intersections to about the sampling tolerance.
 """
 from __future__ import annotations
 
+import bisect
 import collections
 import copy
+import math
 
 import numpy as np
 import rhino3dm
@@ -2523,6 +2525,7 @@ def _refine_bowed_trim_uv(sf, ctrl2, iso, deg3, ctrl3, U3, thresh=5e-4, max_roun
 
 ENABLE_EDGE_HAIRPIN_CLEANUP = False
 ENABLE_CONSTRAINED_SMOOTH_FIT = True
+ENABLE_SHARP_CORNER_SPLIT = True
 _CAPTURE_CONSTRAINED_FIT_EDGES = False
 _CONSTRAINED_FIT_CALL_STATS = []
 
@@ -2891,6 +2894,209 @@ def _cleanup_mated_chain_v2(U0, U1, XM, sf0, sf1, iso0, iso1, max_excursion=5e-4
         clusters += 1
 
     return u0[surv2], u1[surv2], ch[surv2], spurs, clusters
+
+
+def _collapse_sharp_apex_bevels(U0, U1, XM, s0, s1, iso0, iso1, srf_objs, max_bevel=2e-4, dot_thresh=-0.5):
+    """Collapse sub-max_bevel micro-chords bridging sharp reversals (dot < dot_thresh) into a single apex point."""
+    sf0, sf1 = srf_objs[s0], srf_objs[s1]
+    is_closed = float(np.linalg.norm(XM[0] - XM[-1])) < 2e-5
+    min_rem = 4 if is_closed else 3
+    collapsed = 0
+    while len(XM) > min_rem:
+        n = len(XM)
+        pinned = _transverse_crease_pins(U0, sf0) | _transverse_crease_pins(U1, sf1)
+        pinned[0] = True
+        pinned[-1] = True
+        best_k = None
+        best_d = max_bevel
+        for k in range(1, n - 2):
+            if pinned[k] and pinned[k + 1]:
+                continue
+            d_bev = float(np.linalg.norm(XM[k + 1] - XM[k]))
+            if d_bev >= best_d:
+                continue
+            v_in = XM[k] - XM[k - 1]
+            v_out = XM[k + 2] - XM[k + 1]
+            ni, no = float(np.linalg.norm(v_in)), float(np.linalg.norm(v_out))
+            if ni <= 1e-12 or no <= 1e-12:
+                continue
+            if float(np.dot(v_in, v_out)) / (ni * no) < dot_thresh:
+                best_d = d_bev
+                best_k = k
+        if best_k is None:
+            break
+        k = best_k
+        if pinned[k]:
+            keep_mask = np.ones(n, dtype=bool)
+            keep_mask[k + 1] = False
+            U0, U1, XM = U0[keep_mask], U1[keep_mask], XM[keep_mask]
+        elif pinned[k + 1]:
+            keep_mask = np.ones(n, dtype=bool)
+            keep_mask[k] = False
+            U0, U1, XM = U0[keep_mask], U1[keep_mask], XM[keep_mask]
+        else:
+            u0_m = 0.5 * (U0[k] + U0[k + 1])
+            u1_m = 0.5 * (U1[k] + U1[k + 1])
+            p0_m = sf0.eval(u0_m[None, 0], u0_m[None, 1])[0]
+            p1_m = sf1.eval(u1_m[None, 0], u1_m[None, 1])[0]
+            p_tgt = 0.5 * (p0_m + p1_m)
+            lo0, hi0 = _subpatch_bounds(sf0, U0[k], U0[k + 1], iso0)
+            lo1, hi1 = _subpatch_bounds(sf1, U1[k], U1[k + 1], iso1)
+            u0_p = _project_grouped(srf_objs, np.array([s0], np.int64), p_tgt[None, :], u0_m[None, :], lo0[None, :], hi0[None, :], rounds=8)[0]
+            u1_p = _project_grouped(srf_objs, np.array([s1], np.int64), p_tgt[None, :], u1_m[None, :], lo1[None, :], hi1[None, :], rounds=8)[0]
+            q0 = sf0.eval(u0_p[None, 0], u0_p[None, 1])[0]
+            q1 = sf1.eval(u1_p[None, 0], u1_p[None, 1])[0]
+            if float(np.linalg.norm(q0 - q1)) <= max(float(np.linalg.norm(p0_m - p1_m)), 1e-6) + 1e-5:
+                u0_m, u1_m = u0_p, u1_p
+                p_apex = 0.5 * (q0 + q1)
+            else:
+                p_apex = p_tgt
+            U0 = U0.copy()
+            U1 = U1.copy()
+            XM = XM.copy()
+            U0[k] = u0_m
+            U1[k] = u1_m
+            XM[k] = p_apex
+            keep_mask = np.ones(n, dtype=bool)
+            keep_mask[k + 1] = False
+            U0, U1, XM = U0[keep_mask], U1[keep_mask], XM[keep_mask]
+        collapsed += 1
+    return U0, U1, XM, collapsed
+
+
+def _find_sharp_reversal_splits(U0, U1, XM, sf0, sf1, min_angle_deg=120.0, min_subedge_len=0.005):
+    """Return sorted interior indices where net 3D turn >= min_angle_deg and all sub-edges stay >= min_subedge_len."""
+    n = len(XM)
+    if n < 3:
+        return []
+    seg_len = np.linalg.norm(np.diff(XM, axis=0), axis=1)
+    arc = np.zeros(n, dtype=float)
+    arc[1:] = np.cumsum(seg_len)
+    total_len = float(arc[-1])
+    if total_len < 2.0 * min_subedge_len:
+        return []
+
+    cos_thresh = math.cos(math.radians(min_angle_deg))
+    rng0 = max(float(sf0.range.max()), 1e-12)
+    rng1 = max(float(sf1.range.max()), 1e-12)
+    cands = []
+    for k in range(1, n - 1):
+        if arc[k] < min_subedge_len or (total_len - arc[k]) < min_subedge_len:
+            continue
+        v_in = XM[k] - XM[k - 1]
+        v_out = XM[k + 1] - XM[k]
+        ni, no = float(np.linalg.norm(v_in)), float(np.linalg.norm(v_out))
+        if ni <= 1e-12 or no <= 1e-12:
+            continue
+        cs = float(np.dot(v_in, v_out)) / (ni * no)
+        if cs <= cos_thresh:
+            cands.append((cs, -min(arc[k], total_len - arc[k]), k))
+    if not cands:
+        return []
+
+    cands.sort()
+    kept = [0, n - 1]
+    for _, _, k in cands:
+        pos = bisect.bisect_left(kept, k)
+        left, right = kept[pos - 1], kept[pos]
+        if k - left < 1 or right - k < 1:
+            continue
+        if (arc[k] - arc[left]) < min_subedge_len or (arc[right] - arc[k]) < min_subedge_len:
+            continue
+        if float(np.ptp(U0[left:k + 1], axis=0).max()) <= 1e-12 * rng0:
+            continue
+        if float(np.ptp(U0[k:right + 1], axis=0).max()) <= 1e-12 * rng0:
+            continue
+        if float(np.ptp(U1[left:k + 1], axis=0).max()) <= 1e-12 * rng1:
+            continue
+        if float(np.ptp(U1[k:right + 1], axis=0).max()) <= 1e-12 * rng1:
+            continue
+        kept.insert(pos, k)
+    return kept[1:-1]
+
+
+def _split_mated_edge_at_indices(
+    ei, split_idx, U0, U1, XM, s0, s1, iso0, iso1,
+    c2, c3, verts, edges, trims, loops, f_of_trim, trim_raw_uv, edge_chains, orig_chains, vert_max_tol, tol_min,
+):
+    """Split mated edge ei at split_idx along (U0, U1, XM) cleanly before curve fitting."""
+    e = edges[ei]
+    t0, t1 = e[3]
+    ea, eb = e[2]
+    pts_idx = [0] + list(split_idx) + [len(XM) - 1]
+    m = len(pts_idx) - 1
+    rev_t0 = bool(trims[t0][4])
+    rev_t1 = bool(trims[t1][4])
+
+    v_seq = [ea]
+    for k in split_idx:
+        vi_new = len(verts)
+        verts.append([tuple(map(float, XM[k])), [], tol_min])
+        vert_max_tol.append(tol_min)
+        v_seq.append(vi_new)
+    v_seq.append(eb)
+
+    sub_eis, sub_t0s, sub_t1s = [], [], []
+    for j in range(m):
+        a, b = pts_idx[j], pts_idx[j + 1]
+        va_j, vb_j = v_seq[j], v_seq[j + 1]
+        sub_U0 = U0[a:b + 1].copy()
+        sub_U1 = U1[a:b + 1].copy()
+        sub_XM = XM[a:b + 1].copy()
+        raw_sub0 = sub_U0[::-1].copy() if rev_t0 else sub_U0.copy()
+        raw_sub1 = sub_U1[::-1].copy() if rev_t1 else sub_U1.copy()
+        tv0 = (vb_j, va_j) if rev_t0 else (va_j, vb_j)
+        tv1 = (vb_j, va_j) if rev_t1 else (va_j, vb_j)
+
+        if j == 0:
+            sub_ei, st0, st1 = ei, t0, t1
+            e[2] = (va_j, vb_j)
+            trims[t0][3] = tv0
+            trims[t1][3] = tv1
+            trim_raw_uv[t0] = raw_sub0
+            trim_raw_uv[t1] = raw_sub1
+        else:
+            sub_ei = len(edges)
+            c3_i = len(c3)
+            c3.append(None)
+            st0 = len(trims)
+            c2_i0 = len(c2)
+            c2.append(None)
+            trims.append([c2_i0, trims[t0][1], sub_ei, tv0, rev_t0, onbrep.MATED, iso0, trims[t0][7]])
+            trim_raw_uv.append(raw_sub0)
+            f_of_trim[st0] = f_of_trim[t0]
+
+            st1 = len(trims)
+            c2_i1 = len(c2)
+            c2.append(None)
+            trims.append([c2_i1, trims[t1][1], sub_ei, tv1, rev_t1, onbrep.MATED, iso1, trims[t1][7]])
+            trim_raw_uv.append(raw_sub1)
+            f_of_trim[st1] = f_of_trim[t1]
+
+            edges.append([c3_i, e[1], (va_j, vb_j), [st0, st1], e[4]])
+
+        edge_chains[sub_ei] = [sub_U0, sub_U1, sub_XM, s0, s1, iso0, iso1]
+        orig_chains[sub_ei] = (sub_U0.copy(), sub_U1.copy(), sub_XM.copy())
+        sub_eis.append(sub_ei)
+        sub_t0s.append(st0)
+        sub_t1s.append(st1)
+
+    if ei in verts[eb][1]:
+        verts[eb][1][verts[eb][1].index(ei)] = sub_eis[-1]
+    elif sub_eis[-1] not in verts[eb][1]:
+        verts[eb][1].append(sub_eis[-1])
+    for j in range(1, m):
+        verts[v_seq[j]][1] = [sub_eis[j - 1], sub_eis[j]]
+
+    seq0 = list(reversed(sub_t0s)) if rev_t0 else list(sub_t0s)
+    lp0 = loops[trims[t0][7]][0]
+    p0 = lp0.index(t0)
+    lp0[p0:p0 + 1] = seq0
+
+    seq1 = list(reversed(sub_t1s)) if rev_t1 else list(sub_t1s)
+    lp1 = loops[trims[t1][7]][0]
+    p1 = lp1.index(t1)
+    lp1[p1:p1 + 1] = seq1
 
 
 def _surface_uv_metric(sf, U, P_3d):
@@ -4298,6 +4504,40 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
     if ENABLE_EDGE_HAIRPIN_CLEANUP:
         _cleanup_edge_hairpins(edge_chains, srf_objs, stats)
 
+    cleaned_in_s35 = set()
+    if ENABLE_SHARP_CORNER_SPLIT:
+        bevels_collapsed = 0
+        edges_split_sharp = 0
+        for ei in list(edge_chains.keys()):
+            U0, U1, XM, s0, s1, iso0, iso1 = edge_chains[ei]
+            e = edges[ei]
+            va, vb = e[2]
+            Xa, Xb = np.array(verts[va][0], float), np.array(verts[vb][0], float)
+            if np.linalg.norm(XM[-1] - Xa) + np.linalg.norm(XM[0] - Xb) < np.linalg.norm(XM[0] - Xa) + np.linalg.norm(XM[-1] - Xb):
+                U0, U1, XM = U0[::-1].copy(), U1[::-1].copy(), XM[::-1].copy()
+            XM[0], XM[-1] = Xa, Xb
+            sf0, sf1 = srf_objs[s0], srf_objs[s1]
+            if ENABLE_CONSTRAINED_SMOOTH_FIT:
+                U0, U1, XM, sp_r, cl_r = _cleanup_mated_chain_v2(U0, U1, XM, sf0, sf1, iso0, iso1)
+                fit_call_stats["closed_spurs_removed"] += sp_r
+                fit_call_stats["clusters_removed"] += cl_r
+                cleaned_in_s35.add(ei)
+            U0, U1, XM, bev_c = _collapse_sharp_apex_bevels(U0, U1, XM, s0, s1, iso0, iso1, srf_objs)
+            bevels_collapsed += bev_c
+            split_idx = _find_sharp_reversal_splits(U0, U1, XM, sf0, sf1, min_angle_deg=120.0, min_subedge_len=0.005)
+            if split_idx:
+                _split_mated_edge_at_indices(
+                    ei, split_idx, U0, U1, XM, s0, s1, iso0, iso1,
+                    c2, c3, verts, edges, trims, loops, f_of_trim, trim_raw_uv, edge_chains, orig_chains, vert_max_tol, TOL_MIN,
+                )
+                for _sei in range(len(edges) - len(split_idx), len(edges)):
+                    cleaned_in_s35.add(_sei)
+                edges_split_sharp += 1
+            else:
+                edge_chains[ei] = [U0, U1, XM, s0, s1, iso0, iso1]
+        stats["sharp_bevels_collapsed"] = stats.get("sharp_bevels_collapsed", 0) + int(bevels_collapsed)
+        stats["sharp_edges_split"] = stats.get("sharp_edges_split", 0) + int(edges_split_sharp)
+
     # 4. Fit piecewise degree-3 NURBS curves & compute honest per-edge/per-vertex tolerances
     edge_mismatches = []
     for ei, (U0, U1, XM, s0, s1, iso0, iso1) in edge_chains.items():
@@ -4316,9 +4556,10 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
             chk_iso1 = iso1 not in (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO)
             raw_ref = (XM.copy(), U0, U1) if fit_captured_edges is not None else None
 
-            U0, U1, XM, sp_r, cl_r = _cleanup_mated_chain_v2(U0, U1, XM, sf0, sf1, iso0, iso1)
-            fit_call_stats["closed_spurs_removed"] += sp_r
-            fit_call_stats["clusters_removed"] += cl_r
+            if ei not in cleaned_in_s35:
+                U0, U1, XM, sp_r, cl_r = _cleanup_mated_chain_v2(U0, U1, XM, sf0, sf1, iso0, iso1)
+                fit_call_stats["closed_spurs_removed"] += sp_r
+                fit_call_stats["clusters_removed"] += cl_r
 
             P0_s = sf0.eval(U0[:, 0], U0[:, 1])
             P1_s = sf1.eval(U1[:, 0], U1[:, 1])
