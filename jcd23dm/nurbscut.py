@@ -2526,6 +2526,7 @@ def _refine_bowed_trim_uv(sf, ctrl2, iso, deg3, ctrl3, U3, thresh=5e-4, max_roun
 ENABLE_EDGE_HAIRPIN_CLEANUP = False
 ENABLE_CONSTRAINED_SMOOTH_FIT = True
 ENABLE_SHARP_CORNER_SPLIT = True
+ENABLE_ENDPOINT_CHATTER_CLEANUP = True
 _CAPTURE_CONSTRAINED_FIT_EDGES = False
 _CONSTRAINED_FIT_CALL_STATS = []
 
@@ -2893,7 +2894,91 @@ def _cleanup_mated_chain_v2(U0, U1, XM, sf0, sf1, iso0, iso1, max_excursion=5e-4
         del surv2[best_slice[0]:best_slice[1]]
         clusters += 1
 
-    return u0[surv2], u1[surv2], ch[surv2], spurs, clusters
+    u0_o, u1_o, ch_o = u0[surv2], u1[surv2], ch[surv2]
+    if ENABLE_ENDPOINT_CHATTER_CLEANUP and len(ch_o) >= 4:
+        pin_o = _transverse_crease_pins(u0_o, sf0) | _transverse_crease_pins(u1_o, sf1)
+        pin_o[0] = True
+        pin_o[-1] = True
+        u0_o, u1_o, ch_o, ec_rem = _strip_endpoint_chatter(
+            u0_o, u1_o, ch_o, pin_o, sf0, sf1, chk_uv0, chk_uv1, min_rem, dot_thresh
+        )
+        clusters += ec_rem
+    return u0_o, u1_o, ch_o, spurs, clusters
+
+
+def _strip_endpoint_chatter(u0, u1, ch, pinned, sf0, sf1, chk_uv0, chk_uv1, min_rem=2, dot_thresh=-0.5, max_dist=1e-3):
+    """Strip multi-bounce (>=2 reversals) sub-max_dist oscillations abutting pinned endpoints, guarded by max_cp/d_ff."""
+    removed = 0
+    rng0 = max(float(sf0.range.max()), 1e-12)
+    rng1 = max(float(sf1.range.max()), 1e-12)
+    ts = np.linspace(0.0, 1.0, 17)
+
+    def _revs(arr):
+        if len(arr) < 3:
+            return 0
+        v = np.diff(arr, axis=0)
+        l = np.linalg.norm(v, axis=1)
+        ok = (l[:-1] > 1e-12) & (l[1:] > 1e-12)
+        if not ok.any():
+            return 0
+        return int((((v[:-1][ok] * v[1:][ok]).sum(1) / (l[:-1][ok] * l[1:][ok])) < dot_thresh).sum())
+
+    def _seg_ok(ia, ib):
+        # Verify linear chord [ia, ib] keeps surface-to-surface d_ff and surface-to-chord max_cp <= max_dist
+        p_ch = (1.0 - ts[:, None]) * ch[ia] + ts[:, None] * ch[ib]
+        uv0_s = (1.0 - ts[:, None]) * u0[ia] + ts[:, None] * u0[ib]
+        uv1_s = (1.0 - ts[:, None]) * u1[ia] + ts[:, None] * u1[ib]
+        P0 = sf0.eval(uv0_s[:, 0], uv0_s[:, 1])
+        P1 = sf1.eval(uv1_s[:, 0], uv1_s[:, 1])
+        d_ff_new = float(np.linalg.norm(P0 - P1, axis=1).max())
+        max_cp = max(float(np.linalg.norm(P0 - p_ch, axis=1).max()), float(np.linalg.norm(P1 - p_ch, axis=1).max()))
+        if d_ff_new > max_dist or max_cp > max_dist:
+            return False
+        # Do not worsen d_ff over the original interior nodes
+        Q0 = sf0.eval(u0[ia:ib + 1, 0], u0[ia:ib + 1, 1])
+        Q1 = sf1.eval(u1[ia:ib + 1, 0], u1[ia:ib + 1, 1])
+        d_ff_old = float(np.linalg.norm(Q0 - Q1, axis=1).max())
+        return d_ff_new <= max(d_ff_old + 1e-4, 5e-4)
+
+    # Check suffix abutting ch[-1], then prefix abutting ch[0]
+    for side in ("end", "start"):
+        n = len(ch)
+        if n <= max(min_rem, 3):
+            break
+        if side == "end":
+            p_end = ch[-1]
+            # Walk inward through unpinned vertices strictly within max_dist of p_end
+            j = n - 2
+            while j >= 1 and (not pinned[j]) and float(np.linalg.norm(ch[j] - p_end)) < max_dist:
+                j -= 1
+            a, b = j, n - 1  # interior nodes to consider dropping: (a+1 .. b-1)
+        else:
+            p_end = ch[0]
+            j = 1
+            while j <= n - 2 and (not pinned[j]) and float(np.linalg.norm(ch[j] - p_end)) < max_dist:
+                j += 1
+            a, b = 0, j
+
+        m_drop = (b - a) - 1
+        if m_drop < 2 or (n - m_drop) < min_rem:
+            continue
+        revs = _revs(ch[a:b + 1])
+        if chk_uv0:
+            revs = max(revs, _revs(u0[a:b + 1]))
+        if chk_uv1:
+            revs = max(revs, _revs(u1[a:b + 1]))
+        if revs < 2:
+            continue
+        if not _seg_ok(a, b):
+            continue
+        keep = np.ones(n, dtype=bool)
+        keep[a + 1:b] = False
+        if float(np.ptp(u0[keep], axis=0).max()) <= 1e-12 * rng0 or float(np.ptp(u1[keep], axis=0).max()) <= 1e-12 * rng1:
+            continue
+        u0, u1, ch, pinned = u0[keep], u1[keep], ch[keep], pinned[keep]
+        removed += m_drop
+
+    return u0, u1, ch, removed
 
 
 def _collapse_sharp_apex_bevels(U0, U1, XM, s0, s1, iso0, iso1, srf_objs, max_bevel=2e-4, dot_thresh=-0.5):
@@ -4560,6 +4645,15 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                 U0, U1, XM, sp_r, cl_r = _cleanup_mated_chain_v2(U0, U1, XM, sf0, sf1, iso0, iso1)
                 fit_call_stats["closed_spurs_removed"] += sp_r
                 fit_call_stats["clusters_removed"] += cl_r
+            elif ENABLE_ENDPOINT_CHATTER_CLEANUP and len(XM) >= 4:
+                pin_o = _transverse_crease_pins(U0, sf0) | _transverse_crease_pins(U1, sf1)
+                pin_o[0] = True
+                pin_o[-1] = True
+                U0, U1, XM, ec_rem = _strip_endpoint_chatter(
+                    U0, U1, XM, pin_o, sf0, sf1, chk_iso0, chk_iso1,
+                    4 if float(np.linalg.norm(XM[0] - XM[-1])) < 2e-5 else 2,
+                )
+                fit_call_stats["clusters_removed"] += ec_rem
 
             P0_s = sf0.eval(U0[:, 0], U0[:, 1])
             P1_s = sf1.eval(U1[:, 0], U1[:, 1])
