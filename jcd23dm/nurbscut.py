@@ -343,7 +343,57 @@ def _polyline(points, dim):
     return onbrep.blob(nc), (0.0, float(t[-1]))
 
 
-def _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, skip, X, gaps=None):
+def _solve_mirror_vertex_pair(sf0, u0, sf1, u1, ax, c0, lock0, lock1, lo0, hi0, lo1, hi1, lim0, lim1):
+    """Exact plane-surface projection for a mirror-pair vertex lying on x_ax = c0."""
+    u0 = u0.copy()
+    u1 = u1.copy()
+    lk0 = np.asarray(lock0, bool)
+    lk1 = np.asarray(lock1, bool)
+    for _ in range(12):
+        X0, Xu0, Xv0 = sf0.eval(u0[None, 0], u0[None, 1], True)
+        fx = float(X0[0, ax] - c0)
+        if abs(fx) <= 1e-13:
+            break
+        g = np.array([0.0 if lk0[0] else float(Xu0[0, ax]), 0.0 if lk0[1] else float(Xv0[0, ax])])
+        g2 = float(g @ g)
+        if g2 <= 1e-24:
+            break
+        step = np.clip(-(fx / g2) * g, -lim0, lim0)
+        nu0 = np.clip(u0 + step, lo0, hi0)
+        if np.linalg.norm(nu0 - u0) <= 1e-15:
+            break
+        u0 = nu0
+    X0 = sf0.eval(u0[None, 0], u0[None, 1])[0]
+    best_u1, best_d = u1.copy(), float(np.linalg.norm(sf1.eval(u1[None, 0], u1[None, 1])[0] - X0))
+    for _ in range(14):
+        if best_d <= 1e-13:
+            break
+        X1, Xu1, Xv1 = sf1.eval(u1[None, 0], u1[None, 1], True)
+        r = X1[0] - X0
+        d = float(np.linalg.norm(r))
+        if d < best_d:
+            best_d = d
+            best_u1 = u1.copy()
+        c0v = np.zeros(3) if lk1[0] else Xu1[0]
+        c1v = np.zeros(3) if lk1[1] else Xv1[0]
+        a = float(c0v @ c0v)
+        b = float(c0v @ c1v)
+        c = float(c1v @ c1v)
+        g0 = float(c0v @ r)
+        g1 = float(c1v @ r)
+        lam = 1e-12 * (a + c) + 1e-28
+        det = (a + lam) * (c + lam) - b * b
+        if abs(det) <= 1e-36:
+            break
+        step = np.array([-((c + lam) * g0 - b * g1) / det, -((a + lam) * g1 - b * g0) / det])
+        u1 = np.clip(u1 + np.clip(step, -lim1, lim1), lo1, hi1)
+    X1f = sf1.eval(u1[None, 0], u1[None, 1])[0]
+    if float(np.linalg.norm(X1f - X0)) < best_d:
+        best_u1 = u1
+    return u0, best_u1
+
+
+def _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, skip, X, gaps=None, mirror_planes=None):
     """Pull the vertices shared by two or more surfaces onto the real intersection of those surfaces.
 
     prim: {pid: {sid: [node, node...]}} (first node of each surface is solved, the others follow it).
@@ -420,6 +470,24 @@ def _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, skip, X, gaps=N
         Pm = Xs.mean(axis=1)
         good = best <= first
         for i, pid in enumerate(pids):
+            if mirror_planes and k == 2:
+                mkey = (min(int(keys[i][0]), int(keys[i][1])), max(int(keys[i][0]), int(keys[i][1])))
+                if mkey in mirror_planes:
+                    ax_m, c0_m = mirror_planes[mkey]
+                    u0_m, u1_m = _solve_mirror_vertex_pair(
+                        surfs[int(keys[i][0])], node_uv[prim[pid][keys[i][0]][0]],
+                        surfs[int(keys[i][1])], node_uv[prim[pid][keys[i][1]][0]],
+                        ax_m, c0_m,
+                        node_lock[prim[pid][keys[i][0]][0]], node_lock[prim[pid][keys[i][1]][0]],
+                        lo[i, 0], hi[i, 0], lo[i, 1], hi[i, 1], lim[i, 0], lim[i, 1],
+                    )
+                    best_uv[i, 0] = u0_m
+                    best_uv[i, 1] = u1_m
+                    q0_m = surfs[int(keys[i][0])].eval(u0_m[None, 0], u0_m[None, 1])[0]
+                    q1_m = surfs[int(keys[i][1])].eval(u1_m[None, 0], u1_m[None, 1])[0]
+                    Pm[i] = 0.5 * (q0_m + q1_m)
+                    best[i] = float(np.abs(q0_m - q1_m).max())
+                    good[i] = True
             if not good[i]:
                 kept += 1
                 worst = max(worst, float(first[i]))
@@ -1022,7 +1090,7 @@ def _relocate_periodic_seams(P, T, pid, tsid, surfs):
     return P_out, T_out, pid_out, tsid_arr, surfs
 
 
-def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
+def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0, mirror_planes=None):
     """One closed piece of the mesh result -> the lists for onbrep.encode_brep plus statistics.
 
     P: (n, 5) x y z u v per property vertex; T: (m, 3); pid: position id per property vertex;
@@ -1145,7 +1213,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
     stats = {"refined": 0, "sampled": 0, "gap": 0.0, "straddle": stats_straddle[0], "triangles": nt}
     gap_at = np.zeros(npos)  # per position: how far apart its surfaces still are there
     if refine:
-        d, k, w = _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, pole_pids, Xp, gap_at)
+        d, k, w = _refine(surfs, node_pid, node_sid, node_uv, node_lock, prim, pole_pids, Xp, gap_at, mirror_planes=mirror_planes)
         stats.update(refined=d, sampled=k, gap=w)
 
     # ---- half edges, mates, faces (= groups of triangles joined across interior edges)
@@ -1187,7 +1255,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
         P2 = P.copy()
         P2[:, :3] = Xp[pid]
         P2[T.ravel()[lv], 3:5] = node_uv[inv]
-        return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1)
+        return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1, mirror_planes=mirror_planes)
     pos = np.searchsorted(ks, HB * big + HA)
     if (pos >= len(ks)).any() or (ks[np.minimum(pos, len(ks) - 1)] != HB * big + HA).any():
         raise CutError("mesh result is not closed")
@@ -1226,7 +1294,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
             P2 = P.copy()  # start again from the refined points, so the second round is quick
             P2[:, :3] = Xp[pid]
             P2[T.ravel()[lv], 3:5] = node_uv[inv]
-            return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1)
+            return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1, mirror_planes=mirror_planes)
     parent = np.arange(nt)
 
     def find(a):
@@ -1273,7 +1341,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                 P2 = P.copy()
                 P2[:, :3] = Xp[pid]
                 P2[T.ravel()[lv], 3:5] = node_uv[inv]
-                return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1)
+                return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1, mirror_planes=mirror_planes)
 
     def he_uv(h):
         """(u, v) at the start and end of a half edge."""
@@ -1467,7 +1535,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                 P2 = P.copy()
                 P2[:, :3] = Xp[pid]
                 P2[T.ravel()[lv], 3:5] = node_uv[inv]
-                return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1)
+                return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1, mirror_planes=mirror_planes)
         if groups is None:
             if DEBUG and counts[cmp_] <= 6:
                 for t_ in np.flatnonzero(comp == cmp_):
@@ -1542,7 +1610,7 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                             P2 = P.copy()
                             P2[:, :3] = Xp[pid]
                             P2[T.ravel()[lv], 3:5] = node_uv[inv]
-                            return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1)
+                            return build_brep(P2, T, remap[pid], tsid, surfs, refine, _pass + 1, mirror_planes=mirror_planes)
                     if len(uv2) < 2:
                         pp = t["path"]
                         raise CutError("trim shrinks to a point: path %s len3d %s uv %s lo %s hi %s seam %s pole %s nodes %s"
@@ -1552,11 +1620,23 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
                     iso = onbrep.NOT_ISO
                     for x, (w_, e_, mid) in ((0, (onbrep.W_ISO, onbrep.E_ISO, onbrep.X_ISO)),
                                              (1, (onbrep.S_ISO, onbrep.N_ISO, onbrep.Y_ISO))):
-                        if np.ptp(uv2[:, x]) <= 1e-12 * sf.range[x]:
+                        eps_iso = 1e-12 * sf.range[x]
+                        if np.ptp(uv2[:, x]) <= eps_iso:
                             val = uv2[0, x]
                             uv2 = uv2.copy()
-                            uv2[:, x] = val
-                            iso = w_ if val == sf.lo[x] else e_ if val == sf.hi[x] else mid
+                            if ENABLE_MIRROR_PLANE_CLIP:
+                                if abs(val - sf.lo[x]) <= eps_iso:
+                                    val = sf.lo[x]
+                                    iso = w_
+                                elif abs(val - sf.hi[x]) <= eps_iso:
+                                    val = sf.hi[x]
+                                    iso = e_
+                                else:
+                                    iso = mid
+                                uv2[:, x] = val
+                            else:
+                                uv2[:, x] = val
+                                iso = w_ if val == sf.lo[x] else e_ if val == sf.hi[x] else mid
                     b2, dom2 = _polyline(uv2[[0, -1]] if iso in (onbrep.W_ISO, onbrep.E_ISO, onbrep.S_ISO, onbrep.N_ISO) else uv2, 2)
                     ti = len(trims)
                     va, vb = vertex(t["path"][0]), vertex(t["path"][-1])
@@ -1610,7 +1690,14 @@ def build_brep(P, T, pid, tsid, surfs, refine=True, _pass=0):
             *parts, srf_objs, trim_raw_uv, edge_path, Xp, stats
         )
     if refine:
-        parts = _refine_brep_curves(*parts, srf_objs, trim_raw_uv, edge_path, Xp, stats)
+        mp_by_obj = None
+        if mirror_planes:
+            mp_by_obj = {
+                (min(id(surfs[a]), id(surfs[b])), max(id(surfs[a]), id(surfs[b]))): pl
+                for (a, b), pl in mirror_planes.items()
+                if a in surfs and b in surfs
+            }
+        parts = _refine_brep_curves(*parts, srf_objs, trim_raw_uv, edge_path, Xp, stats, mirror_planes_by_obj=mp_by_obj)
     c2, c3, srf, verts, edges, trims, loops, faces = parts
     stats.update(faces=len(faces), edges=len(edges), vertices=len(verts), trims=len(trims))
     parts = (c2, c3, srf, [tuple(v) for v in verts], [tuple(e) for e in edges], trims, loops, faces)
@@ -1907,8 +1994,69 @@ def _project_grouped(sfs_list, s_idx, X_tgt, uv_seed, lo, hi, rounds=12):
 ENABLE_MONOTONE_SSI = False
 
 
+def _solve_mirror_plane_rows(sfs_list, s0_idx, s1_idx, uv0, uv1, X_chord, tau, max_drift, lo0, hi0, lo1, hi1, mirror_planes):
+    """Exact orthogonal plane+normal-plane solver for mirror-clipped pairs (s0, s1) meeting on x_ax = c0."""
+    for r in range(len(s0_idx)):
+        sa, sb = int(s0_idx[r]), int(s1_idx[r])
+        mkey = (min(sa, sb), max(sa, sb))
+        if mkey not in mirror_planes:
+            continue
+        ax, c0 = mirror_planes[mkey]
+        sf0, sf1 = sfs_list[sa], sfs_list[sb]
+        u0 = uv0[r].copy()
+        u1 = uv1[r].copy()
+        l0, h0, l1, h1 = lo0[r], hi0[r], lo1[r], hi1[r]
+        lk0 = (h0 - l0) < 1e-14
+        lk1 = (h1 - l1) < 1e-14
+        lim0 = 0.35 * (h0 - l0)
+        lim1 = 0.35 * (h1 - l1)
+        tr = tau[r]
+        Xc = X_chord[r]
+        best_u0 = u0.copy()
+        best_fx = 1e9
+        for _ in range(12):
+            X0, Xu0, Xv0 = sf0.eval(u0[None, 0], u0[None, 1], True)
+            f0 = float(X0[0, ax] - c0)
+            f1 = float((X0[0] - Xc) @ tr)
+            if abs(f0) < best_fx and float(np.linalg.norm(X0[0] - Xc)) <= float(max_drift[r]):
+                best_fx = abs(f0)
+                best_u0 = u0.copy()
+            if abs(f0) <= 1e-13 and abs(f1) <= 1e-12:
+                best_u0 = u0.copy()
+                break
+            if lk0[0] or lk0[1]:
+                g = np.array([0.0 if lk0[0] else float(Xu0[0, ax]), 0.0 if lk0[1] else float(Xv0[0, ax])])
+                g2 = float(g @ g)
+                if g2 <= 1e-24:
+                    break
+                step = -(f0 / g2) * g
+            else:
+                J = np.array([
+                    [float(Xu0[0, ax]), float(Xv0[0, ax])],
+                    [float(Xu0[0] @ tr), float(Xv0[0] @ tr)],
+                ])
+                det = float(J[0, 0] * J[1, 1] - J[0, 1] * J[1, 0])
+                if abs(det) <= 1e-20:
+                    g = np.array([float(Xu0[0, ax]), float(Xv0[0, ax])])
+                    g2 = float(g @ g)
+                    if g2 <= 1e-24:
+                        break
+                    step = -(f0 / g2) * g
+                else:
+                    step = np.array([
+                        (-J[1, 1] * f0 + J[0, 1] * f1) / det,
+                        (J[1, 0] * f0 - J[0, 0] * f1) / det,
+                    ])
+            u0 = np.clip(u0 + np.clip(step, -lim0, lim0), l0, h0)
+        u0_f = best_u0 if best_fx < 1e-6 else u0
+        X0f = sf0.eval(u0_f[None, 0], u0_f[None, 1])[0]
+        _, u1_f = _solve_mirror_vertex_pair(sf0, u0_f, sf1, u1, ax, c0, lk0, lk1, l0, h0, l1, h1, lim0, lim1)
+        # Keep exact X0f projection on sf1
+        uv0[r], uv1[r] = u0_f, u1_f
+
+
 def _solve_ssi_grouped(
-    sfs_list, s0_idx, s1_idx, uv0_init, uv1_init, X_chord, tau, max_drift, lo0, hi0, lo1, hi1, max_tan_drift=None
+    sfs_list, s0_idx, s1_idx, uv0_init, uv1_init, X_chord, tau, max_drift, lo0, hi0, lo1, hi1, max_tan_drift=None, mirror_planes=None
 ):
     if ENABLE_MONOTONE_SSI:
         td_lim = (0.10 * max_drift) if max_tan_drift is None else max_tan_drift
@@ -2097,6 +2245,8 @@ def _solve_ssi_grouped(
             uv0[graz[ok]] = u0g[ok]
             uv1[graz[ok]] = u1g[ok]
 
+        if mirror_planes:
+            _solve_mirror_plane_rows(sfs_list, s0_idx, s1_idx, uv0, uv1, X_chord, tau, max_drift, lo0, hi0, lo1, hi1, mirror_planes)
         P0 = _eval_grouped(sfs_list, s0_idx, uv0)
         P1 = _eval_grouped(sfs_list, s1_idx, uv1)
         return uv0, uv1, 0.5 * (P0 + P1), np.linalg.norm(P0 - P1, axis=1)
@@ -2527,6 +2677,7 @@ ENABLE_EDGE_HAIRPIN_CLEANUP = False
 ENABLE_CONSTRAINED_SMOOTH_FIT = True
 ENABLE_SHARP_CORNER_SPLIT = True
 ENABLE_ENDPOINT_CHATTER_CLEANUP = True
+ENABLE_MIRROR_PLANE_CLIP = True
 _CAPTURE_CONSTRAINED_FIT_EDGES = False
 _CONSTRAINED_FIT_CALL_STATS = []
 
@@ -3795,9 +3946,19 @@ def _fit_constrained_pspline(pts, dim, tol_geom=2.5e-4, sf=None, X_ref=None, iso
     return _encode_nurbs_curve_deg3(all_ctrl, U_all)
 
 
-def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, Xp, stats):
+def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, Xp, stats, mirror_planes_by_obj=None):
     """Solve true surface-surface intersections along all edges, fit degree-3 NURBS curves, and set per-edge tolerances."""
     TOL_MIN = 1e-6
+    mp_srf = None
+    if mirror_planes_by_obj:
+        mp_srf = {}
+        for i in range(len(srf_objs)):
+            ida = id(srf_objs[i])
+            for j in range(i + 1, len(srf_objs)):
+                idb = id(srf_objs[j])
+                k = (ida, idb) if ida < idb else (idb, ida)
+                if k in mirror_planes_by_obj:
+                    mp_srf[(i, j)] = mirror_planes_by_obj[k]
     f_of_trim = {ti: fi for fi, (llis, _, _) in enumerate(faces) for li in llis for ti in loops[li][0]}
     vert_max_tol = [TOL_MIN] * len(verts)
     if ENABLE_CONSTRAINED_SMOOTH_FIT:
@@ -4226,6 +4387,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                 v_Xc_a, v_tau_a, np.array(v_md),
                 v_lo0_a, v_hi0_a, v_lo1_a, v_hi1_a,
                 max_tan_drift=np.array(v_td),
+                mirror_planes=mp_srf,
             )
             # Pass 2B: Normal-plane-locked retry where 0.35*l_adj clipped normal facet pull and left gap > 1e-4 mm
             retry_k = np.flatnonzero(rgap > 1e-4)
@@ -4239,6 +4401,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                     v_Xc_a[retry_k], v_tau_a[retry_k], md_r,
                     v_lo0_a[retry_k], v_hi0_a[retry_k], v_lo1_a[retry_k], v_hi1_a[retry_k],
                     max_tan_drift=td_r,
+                    mirror_planes=mp_srf,
                 )
                 imp_r = rgap_r < rgap[retry_k]
                 acc_k = retry_k[imp_r]
@@ -4277,6 +4440,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                             xm_c[None, :], tau_c[None, :], np.array([max(0.5 * lc, 0.02)]),
                             l0[None, :], h0[None, :], l1[None, :], h1[None, :],
                             max_tan_drift=np.array([1e-6]),
+                            mirror_planes=mp_srf,
                         )
                         cu0[i], cu1[i], cch[i] = pu0[0], pu1[0], pM[0]
                 edge_chains[ei][0] = cu0
@@ -4385,6 +4549,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                 srf_objs, q_s0, q_s1, q_u0, q_u1, q_Xc, q_tau_a, np.array(q_md),
                 q_lo0_a, q_hi0_a, q_lo1_a, q_hi1_a,
                 max_tan_drift=np.array(q_td),
+                mirror_planes=mp_srf,
             )
 
             by_ei = collections.defaultdict(dict)
@@ -4421,6 +4586,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                     srf_objs, q_s0[rj], q_s1[rj], q_u0[rj], q_u1[rj], q_Xc[rj], q_tau_a[rj], md_ret,
                     q_lo0_a[rj], q_hi0_a[rj], q_lo1_a[rj], q_hi1_a[rj],
                     max_tan_drift=td_ret,
+                    mirror_planes=mp_srf,
                 )
                 for jj, j in enumerate(rej_local):
                     idx = int(need[j])
@@ -4514,6 +4680,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
                 srf_objs, np.array(v_s0), np.array(v_s1), np.array(v_u0), np.array(v_u1),
                 np.array(v_Xc), np.array(v_tau), np.array(v_md),
                 np.array(v_lo0), np.array(v_hi0), np.array(v_lo1), np.array(v_hi1),
+                mirror_planes=mp_srf,
             )
             for k, (ei, i) in enumerate(v_ref):
                 edge_chains[ei][0][i] = ru0[k]
@@ -4567,6 +4734,7 @@ def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs
             su0, su1, sM, _ = _solve_ssi_grouped(
                 srf_objs, q_s0, q_s1, q_u0, q_u1, q_Xc, np.array(q_tau), np.array(q_md),
                 np.array(q_lo0), np.array(q_hi0), np.array(q_lo1), np.array(q_hi1),
+                mirror_planes=mp_srf,
             )
             by_ei = collections.defaultdict(dict)
             for j, idx in enumerate(need):
@@ -4926,10 +5094,90 @@ def _drop_copies(parts, count):
     return [k[0] for k in keep]
 
 
+def _find_mirror_clip_pairs(model, top, max_mirror_rel=1e-5, max_cross_angle_deg=15.0):
+    """Detect exact axis-aligned mirror-symmetric open cubic tube pairs whose centerlines cross the symmetry plane."""
+    pos = []
+
+    def walk(e):
+        if e is None:
+            return
+        if e[0] == "s":
+            pos.append(e[1])
+        elif e[0] == "u":
+            for k in e[1]:
+                walk(k)
+        elif e[0] == "d":
+            walk(e[1])
+
+    walk(top)
+    metas = {}
+    for idx in sorted(set(pos)):
+        tm = _extract_tube_or_dome(model.items[idx])
+        if tm is not None and not tm["w_pole"] and not tm["e_pole"]:
+            metas[idx] = tm
+    ids = sorted(metas)
+    used = set()
+    clip_map = {}
+    cos_min = math.cos(math.radians(max_cross_angle_deg))
+    for i, ia in enumerate(ids):
+        if ia in used:
+            continue
+        ta = metas[ia]
+        cA = ta["c_uv"]
+        size = ta["size"]
+        for ib in ids[i + 1:]:
+            if ib in used:
+                continue
+            tb = metas[ib]
+            if cA.shape != tb["c_uv"].shape:
+                continue
+            if not (np.allclose(ta["ku"], tb["ku"]) and np.allclose(ta["kv_raw"], tb["kv_raw"])):
+                continue
+            cB = tb["c_uv"]
+            matched = None
+            for ax in range(3):
+                c0 = 0.5 * float(cA[..., ax].mean() + cB[..., ax].mean())
+                cBm = cB.copy()
+                cBm[..., ax] = 2.0 * c0 - cBm[..., ax]
+                if float(np.linalg.norm(cA - cBm, axis=-1).max()) > max_mirror_rel * size:
+                    continue
+                e0 = float(cA[0, :, ax].mean() - c0)
+                e1 = float(cA[-1, :, ax].mean() - c0)
+                if e0 * e1 >= 0.0 or min(abs(e0), abs(e1)) <= 1e-4 * size:
+                    continue
+                c_u, ku = ta["c_u"], ta["ku"]
+                LA = float(ku[-1] - ku[0])
+                ku0 = ku - ku[0]
+                us = np.linspace(0.0, LA, 201)
+                xs = np.array([_eval_clamped_u3(c_u, ku0, u)[:, ax].mean() - c0 for u in us])
+                cr = np.flatnonzero(xs[:-1] * xs[1:] <= 0.0)
+                if not len(cr):
+                    continue
+                k = int(cr[0])
+                uc = float(us[k] + xs[k] / (xs[k] - xs[k + 1] + 1e-30) * (us[k + 1] - us[k]))
+                tv = (_eval_clamped_u3(c_u, ku0, min(LA, uc + 1e-3)) - _eval_clamped_u3(c_u, ku0, max(0.0, uc - 1e-3))).mean(0)
+                tn = float(np.linalg.norm(tv))
+                if tn <= 1e-12 or abs(float(tv[ax])) / tn < cos_min:
+                    continue
+                sgn_a = 1.0 if float(cA[..., ax].mean() - c0) >= 0.0 else -1.0
+                matched = (ax, c0, sgn_a)
+                break
+            if matched is not None:
+                ax, c0, sgn_a = matched
+                clip_map[ia] = (ax, c0, sgn_a, ib)
+                clip_map[ib] = (ax, c0, -sgn_a, ia)
+                used.add(ia)
+                used.add(ib)
+                break
+    return clip_map
+
+
 def _cut_top(model, n, top, per_span, refine, salt):
     """Evaluate one top-level expression of model.tree; each closed piece -> a record."""
     surfs = {}
     copies = [0]
+    clip_map = _find_mirror_clip_pairs(model, top) if ENABLE_MIRROR_PLANE_CLIP else {}
+    leaf_oid = {}
 
     def leaf(idx):
         try:
@@ -4937,7 +5185,14 @@ def _cut_top(model, n, top, per_span, refine, salt):
             man = sf.manifold()
         except NotSolid:
             return None
-        surfs[man.original_id()] = sf
+        oid = man.original_id()
+        surfs[oid] = sf
+        if idx in clip_map:
+            ax, c0, sgn, _ = clip_map[idx]
+            nrm = [0.0, 0.0, 0.0]
+            nrm[ax] = sgn
+            man = man.trim_by_plane(tuple(nrm), sgn * c0)
+            leaf_oid[idx] = oid
         return man
 
     def build(e):
@@ -4962,6 +5217,13 @@ def _cut_top(model, n, top, per_span, refine, salt):
     man = build(top)
     if man is None or man.is_empty():
         return out
+    mirror_planes = None
+    if clip_map:
+        mirror_planes = {}
+        for ia, (ax, c0, _, ib) in clip_map.items():
+            if ia < ib and ia in leaf_oid and ib in leaf_oid:
+                oa, ob = leaf_oid[ia], leaf_oid[ib]
+                mirror_planes[(min(oa, ob), max(oa, ob))] = (ax, c0)
     man_bb = man.bounding_box()
     man_ext = max(man_bb[3] - man_bb[0], man_bb[4] - man_bb[1], man_bb[5] - man_bb[2], 1e-12)
     for piece in man.decompose():
@@ -4982,8 +5244,10 @@ def _cut_top(model, n, top, per_span, refine, salt):
             tsid = np.zeros(len(T), np.int64)
             for r in range(len(ro)):
                 tsid[ri[r] // 3: ri[r + 1] // 3] = ro[r]
-            parts, st = build_brep(P, T, pid, tsid, surfs, refine)
+            parts, st = build_brep(P, T, pid, tsid, surfs, refine, mirror_planes=mirror_planes)
             st["copies"] = copies[0]
+            if clip_map:
+                st["mirror_clip_pairs"] = len(clip_map) // 2
             rec["stats"] = st
             brep, ok, log = onbrep.make_brep(*parts)
             rec.update(brep=brep, ok=bool(ok and brep is not None), report=log)
