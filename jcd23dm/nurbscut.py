@@ -3946,7 +3946,7 @@ def _fit_constrained_pspline(pts, dim, tol_geom=2.5e-4, sf=None, X_ref=None, iso
     return _encode_nurbs_curve_deg3(all_ctrl, U_all)
 
 
-def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, Xp, stats, mirror_planes_by_obj=None):
+def _refine_brep_curves(c2, c3, srf, verts, edges, trims, loops, faces, srf_objs, trim_raw_uv, edge_path, Xp, stats, *, mirror_planes_by_obj=None):
     """Solve true surface-surface intersections along all edges, fit degree-3 NURBS curves, and set per-edge tolerances."""
     TOL_MIN = 1e-6
     mp_srf = None
